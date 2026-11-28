@@ -17,6 +17,17 @@ CREATE TABLE nfl_kickoffs (
 
 CREATE INDEX idx_nfl_kickoffs_verified_kickoff ON nfl_kickoffs (kickoff_at) WHERE verified;
 
+-- Teams confirmed to have no game in a week. A week's slate is complete only
+-- when every NFL team has a verified game or a bye.
+CREATE TABLE nfl_team_byes (
+    season      TEXT        NOT NULL,
+    week        INT         NOT NULL,
+    team        TEXT        NOT NULL,
+    source      TEXT        NOT NULL,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (season, week, team)
+);
+
 -- One published Sleeper projection pull. A capture and its rows commit in one
 -- transaction; capture_key makes a retried activity in the same workflow run
 -- return the existing capture instead of writing a second one.
@@ -41,10 +52,13 @@ CREATE TABLE sleeper_projection_captures (
 CREATE INDEX idx_sleeper_projection_captures_week ON sleeper_projection_captures (season, target_week, captured_at DESC);
 
 -- Game IDs seen in a capture and the UTC kickoff cutoff each was judged
--- against, so a late snapshot cannot pass for a pregame one.
+-- against, so a late snapshot cannot pass for a pregame one. team_a and team_b
+-- (alphabetical) are set only when the game ID matches one verified matchup.
 CREATE TABLE sleeper_projection_capture_games (
     capture_id        BIGINT      NOT NULL REFERENCES sleeper_projection_captures(id) ON DELETE CASCADE,
     game_id           TEXT        NOT NULL,
+    team_a            TEXT        NOT NULL DEFAULT '',
+    team_b            TEXT        NOT NULL DEFAULT '',
     kickoff_at        TIMESTAMPTZ,
     kickoff_verified  BOOLEAN     NOT NULL,
     replay_eligible   BOOLEAN,
@@ -95,4 +109,5 @@ DROP TABLE IF EXISTS sleeper_player_status_observations;
 DROP TABLE IF EXISTS sleeper_player_projections;
 DROP TABLE IF EXISTS sleeper_projection_capture_games;
 DROP TABLE IF EXISTS sleeper_projection_captures;
+DROP TABLE IF EXISTS nfl_team_byes;
 DROP TABLE IF EXISTS nfl_kickoffs;

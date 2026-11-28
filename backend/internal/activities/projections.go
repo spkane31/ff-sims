@@ -64,6 +64,9 @@ func NewProjectionActivitiesFromEnv(db *gorm.DB, sc *sleeper.Client) (*Projectio
 		}
 		retention = n
 	}
+	if len(companies) == 0 {
+		return nil, errors.New("SLEEPER_PROJECTION_COMPANIES must name at least one company")
+	}
 	return &ProjectionActivities{DB: db, Sleeper: sc, Companies: companies, RetentionDays: retention}, nil
 }
 
@@ -116,14 +119,14 @@ func (a *ProjectionActivities) CaptureProjections(ctx context.Context, params Ca
 	}
 	res.SourceRows = len(raw)
 
-	var kickoffs []models.NFLKickoff
-	if err := a.DB.WithContext(ctx).Where("season = ? AND week = ?", params.Season, params.Week).Find(&kickoffs).Error; err != nil {
-		return res, fmt.Errorf("load kickoffs: %w", err)
+	slate, err := a.loadSlate(ctx, params.Season, params.Week)
+	if err != nil {
+		return res, err
 	}
-	elig := judgeEligibility(parsed.rows, kickoffs, capturedAt, params.Week > params.CurrentWeek)
+	elig := judgeEligibility(parsed.rows, slate, capturedAt, params.Week > params.CurrentWeek)
 	if elig.fullyStarted {
 		res.Skipped = true
-		res.SkipReason = fmt.Sprintf("final verified kickoff %s has passed", elig.finalKickoff.Format(time.RFC3339))
+		res.SkipReason = fmt.Sprintf("final verified kickoff %s has passed", slate.final.Format(time.RFC3339))
 		return res, nil
 	}
 
@@ -239,8 +242,8 @@ type parsedProjections struct {
 
 // parseProjections validates a projection response and converts the
 // fantasy-position rows. An empty response, a row for another week, a row
-// missing its player or company, or a repeated player/company pair fails the
-// whole response.
+// missing its player or company, a nested player ID that disagrees with the
+// row's, or a repeated player/company pair fails the whole response.
 func parseProjections(raw []sleeper.Projection, season string, week int) (parsedProjections, error) {
 	var out parsedProjections
 	if len(raw) == 0 {
@@ -259,6 +262,9 @@ func parseProjections(raw []sleeper.Projection, season string, week int) (parsed
 		}
 		if r.Season != season || r.Week != week {
 			return out, fmt.Errorf("malformed row %d: player %s is for %s week %d", i, r.PlayerID, r.Season, r.Week)
+		}
+		if r.Player != nil && r.Player.PlayerID != "" && r.Player.PlayerID != r.PlayerID {
+			return out, fmt.Errorf("malformed row %d: player_id %s but nested player_id %s", i, r.PlayerID, r.Player.PlayerID)
 		}
 		if r.Player == nil || !keep[r.Player.Position] {
 			continue
@@ -342,169 +348,310 @@ func classifyStats(stats json.RawMessage) (string, weekStatPoints, error) {
 	return models.ProjectionRowKindProjection, pts, nil
 }
 
+// matchup is a pair of teams in alphabetical order.
+type matchup struct{ a, b string }
+
+func newMatchup(x, y string) matchup {
+	if y < x {
+		x, y = y, x
+	}
+	return matchup{x, y}
+}
+
+func (m matchup) String() string { return m.a + "-" + m.b }
+
+// slate is the verified schedule for one week. Its completeness comes only
+// from stored schedule evidence, never from which games a response contains.
+type slate struct {
+	games       map[matchup]time.Time
+	unaccounted []string // teams without exactly one of a verified game or a bye
+	first       time.Time
+	final       time.Time
+}
+
+func (s slate) complete() bool { return len(s.games) > 0 && len(s.unaccounted) == 0 }
+
+func (a *ProjectionActivities) loadSlate(ctx context.Context, season string, week int) (slate, error) {
+	var kickoffs []models.NFLKickoff
+	if err := a.DB.WithContext(ctx).Where("season = ? AND week = ?", season, week).Find(&kickoffs).Error; err != nil {
+		return slate{}, fmt.Errorf("load kickoffs: %w", err)
+	}
+	var byes []models.NFLTeamBye
+	if err := a.DB.WithContext(ctx).Where("season = ? AND week = ?", season, week).Find(&byes).Error; err != nil {
+		return slate{}, fmt.Errorf("load byes: %w", err)
+	}
+	return buildSlate(kickoffs, byes), nil
+}
+
+// buildSlate accepts a game only when both teams' rows are verified, name
+// each other, and agree on the kickoff.
+func buildSlate(kickoffs []models.NFLKickoff, byes []models.NFLTeamBye) slate {
+	byTeam := make(map[string]models.NFLKickoff, len(kickoffs))
+	for _, k := range kickoffs {
+		byTeam[k.Team] = k
+	}
+	s := slate{games: map[matchup]time.Time{}}
+	playing := map[string]bool{}
+	for team, k := range byTeam {
+		other, ok := byTeam[k.Opponent]
+		if !ok || team == k.Opponent || other.Opponent != team ||
+			!k.Verified || !other.Verified || !k.KickoffAt.Equal(other.KickoffAt) {
+			continue
+		}
+		playing[team] = true
+		at := k.KickoffAt.UTC()
+		s.games[newMatchup(team, k.Opponent)] = at
+		if s.first.IsZero() || at.Before(s.first) {
+			s.first = at
+		}
+		if at.After(s.final) {
+			s.final = at
+		}
+	}
+	onBye := map[string]bool{}
+	for _, b := range byes {
+		onBye[b.Team] = true
+	}
+	for _, team := range models.NFLTeams {
+		_, scheduled := byTeam[team]
+		if playing[team] == onBye[team] || (onBye[team] && scheduled) {
+			s.unaccounted = append(s.unaccounted, team)
+		}
+	}
+	return s
+}
+
 type eligibility struct {
 	phase          string
 	replayEligible *bool
 	note           string
 	games          []models.SleeperProjectionCaptureGame
 	fullyStarted   bool
-	finalKickoff   time.Time
 }
 
-// judgeEligibility compares capture time with the week's kickoffs. A week is
-// fully covered only when every team with a game in the response has a
-// verified kickoff; only then can its phase be pregame or in-progress, or the
-// week be skipped as fully started.
-func judgeEligibility(rows []models.SleeperPlayerProjection, kickoffs []models.NFLKickoff, capturedAt time.Time, futureWeek bool) eligibility {
-	byTeam := make(map[string]models.NFLKickoff, len(kickoffs))
-	for _, k := range kickoffs {
-		byTeam[k.Team] = k
-	}
-	gameTeams := map[string][]string{}
+// matchGames resolves each game ID in a response to a verified matchup. Every
+// row with the ID must name a team, and the teams and opponents named (Sleeper
+// leaves opponent blank on metadata-only rows) must be exactly one verified
+// pair. A matchup claimed by more than one ID is ambiguous, so none match.
+func matchGames(rows []models.SleeperPlayerProjection, s slate) (ids []string, matched map[string]matchup) {
+	named := map[string]map[string]bool{}
+	blank := map[string]bool{}
 	for _, r := range rows {
-		if r.GameID == "" || r.NflTeam == "" {
+		if r.GameID == "" {
 			continue
 		}
-		teams := gameTeams[r.GameID]
-		if !containsString(teams, r.NflTeam) {
-			gameTeams[r.GameID] = append(teams, r.NflTeam)
+		if named[r.GameID] == nil {
+			named[r.GameID] = map[string]bool{}
+			ids = append(ids, r.GameID)
+		}
+		if r.NflTeam == "" {
+			blank[r.GameID] = true
+			continue
+		}
+		named[r.GameID][r.NflTeam] = true
+		if r.Opponent != "" {
+			named[r.GameID][r.Opponent] = true
 		}
 	}
+	sort.Strings(ids)
 
+	matched = map[string]matchup{}
+	claims := map[matchup]int{}
+	for _, id := range ids {
+		if blank[id] || len(named[id]) != 2 {
+			continue
+		}
+		var teams []string
+		for t := range named[id] {
+			teams = append(teams, t)
+		}
+		m := newMatchup(teams[0], teams[1])
+		if _, ok := s.games[m]; ok {
+			matched[id] = m
+			claims[m]++
+		}
+	}
+	for id, m := range matched {
+		if claims[m] > 1 {
+			delete(matched, id)
+		}
+	}
+	return ids, matched
+}
+
+// judgeEligibility compares capture time with the week's verified slate. Only
+// a complete slate can make a week pregame, in-progress or fully started, and
+// only a game ID matched to a verified matchup can be replay-eligible.
+func judgeEligibility(rows []models.SleeperPlayerProjection, s slate, capturedAt time.Time, futureWeek bool) eligibility {
 	var e eligibility
-	var unverified []string
-	var first time.Time
-	for _, teams := range gameTeams {
-		for _, t := range teams {
-			k, ok := byTeam[t]
-			if !ok || !k.Verified {
-				unverified = append(unverified, t)
-				continue
-			}
-			if first.IsZero() || k.KickoffAt.Before(first) {
-				first = k.KickoffAt
-			}
-			if k.KickoffAt.After(e.finalKickoff) {
-				e.finalKickoff = k.KickoffAt
-			}
-		}
-	}
-	sort.Strings(unverified)
-	covered := len(gameTeams) > 0 && len(unverified) == 0
-
+	var notes []string
 	switch {
-	case covered && !capturedAt.Before(e.finalKickoff):
+	case s.complete() && !capturedAt.Before(s.final):
 		e.fullyStarted = true
 		return e
-	case covered && capturedAt.Before(first):
+	case s.complete() && capturedAt.Before(s.first):
 		e.phase = models.WeekPhasePregame
-		e.replayEligible = boolPtr(true)
-	case covered:
+	case s.complete():
 		e.phase = models.WeekPhaseInProgress
-		e.replayEligible = boolPtr(true)
-		e.note = fmt.Sprintf("week in progress at capture; first kickoff %s", first.Format(time.RFC3339))
+		notes = append(notes, "week in progress at capture; first kickoff "+s.first.Format(time.RFC3339))
 	case futureWeek:
 		e.phase = models.WeekPhaseFuture
-		e.note = "future week without full verified kickoffs; replay eligibility unset"
+		notes = append(notes, "future week without a complete verified slate; replay eligibility unset")
 	default:
 		e.phase = models.WeekPhaseUnverified
-		e.replayEligible = boolPtr(false)
-		if len(gameTeams) == 0 {
-			e.note = "no games in response to compare with verified kickoffs"
-		} else {
-			e.note = "missing verified kickoff for " + strings.Join(unverified, ",")
-		}
+		notes = append(notes, "no verified game or bye for "+strings.Join(s.unaccounted, ","))
 	}
 
-	gameIDs := make([]string, 0, len(gameTeams))
-	for id := range gameTeams {
-		gameIDs = append(gameIDs, id)
-	}
-	sort.Strings(gameIDs)
-	for _, id := range gameIDs {
-		g := models.SleeperProjectionCaptureGame{GameID: id, KickoffVerified: true}
-		for _, t := range gameTeams[id] {
-			k, ok := byTeam[t]
-			if !ok {
-				g.KickoffVerified = false
-				continue
-			}
-			if !k.Verified {
-				g.KickoffVerified = false
-			}
-			at := k.KickoffAt.UTC()
+	ids, matched := matchGames(rows, s)
+	var unmatched []string
+	eligibleGames := 0
+	for _, id := range ids {
+		g := models.SleeperProjectionCaptureGame{GameID: id}
+		m, ok := matched[id]
+		if ok {
+			at := s.games[m]
+			g.TeamA, g.TeamB = m.a, m.b
 			g.KickoffAt = &at
+			g.KickoffVerified = true
+		} else {
+			unmatched = append(unmatched, id)
 		}
-		if g.KickoffAt == nil {
-			g.KickoffVerified = false
-		}
-		switch e.phase {
-		case models.WeekPhasePregame, models.WeekPhaseInProgress:
-			g.ReplayEligible = boolPtr(g.KickoffVerified && g.KickoffAt.After(capturedAt))
-		case models.WeekPhaseUnverified:
-			g.ReplayEligible = boolPtr(false)
+		if e.phase != models.WeekPhaseFuture {
+			eligible := s.complete() && ok && g.KickoffAt.After(capturedAt)
+			g.ReplayEligible = &eligible
+			if eligible {
+				eligibleGames++
+			}
 		}
 		e.games = append(e.games, g)
 	}
+
+	if e.phase != models.WeekPhaseFuture {
+		eligible := eligibleGames > 0
+		e.replayEligible = &eligible
+		if s.complete() {
+			if !eligible {
+				notes = append(notes, "no replay-eligible games in response")
+			}
+			if len(unmatched) > 0 {
+				notes = append(notes, "game IDs without one verified matchup: "+strings.Join(unmatched, ","))
+			}
+		}
+	}
+	e.note = strings.Join(notes, "; ")
 	return e
 }
 
-// ListUpcomingKickoffWindows returns the distinct verified kickoff times
-// within the next horizon, each tagged with its season and week.
-func (a *ProjectionActivities) ListUpcomingKickoffWindows(ctx context.Context, params ListKickoffWindowsParams) ([]KickoffWindow, error) {
-	now := a.now()
+// kickoffWindows returns the distinct verified kickoffs matching the filter.
+func (a *ProjectionActivities) kickoffWindows(ctx context.Context, where string, args ...any) ([]KickoffWindow, error) {
 	var windows []KickoffWindow
 	err := a.DB.WithContext(ctx).Model(&models.NFLKickoff{}).
 		Select("DISTINCT season, week, kickoff_at").
-		Where("verified = ? AND kickoff_at > ? AND kickoff_at <= ?", true, now, now.Add(params.Horizon)).
+		Where("verified = ?", true).
+		Where(where, args...).
 		Order("kickoff_at").
 		Scan(&windows).Error
-	if err != nil {
-		return nil, fmt.Errorf("list kickoff windows: %w", err)
-	}
-	return windows, nil
+	return windows, err
 }
 
-// KickoffWindowConfirmed reports whether a verified kickoff still exists at
-// exactly the window's time, so a pregame run scheduled for a time that has
-// since moved does nothing.
-func (a *ProjectionActivities) KickoffWindowConfirmed(ctx context.Context, w KickoffWindow) (bool, error) {
-	var n int64
-	err := a.DB.WithContext(ctx).Model(&models.NFLKickoff{}).
+// uncoveredGames lists the window's scheduled games that no capture taken in
+// [since, kickoff) made replay-eligible at exactly that kickoff. When
+// companies is non-empty, each company must also have published at least one
+// projection for the game in such a capture.
+func (a *ProjectionActivities) uncoveredGames(ctx context.Context, w KickoffWindow, since time.Time, companies []string) ([]string, error) {
+	var kickoffs []models.NFLKickoff
+	if err := a.DB.WithContext(ctx).
 		Where("season = ? AND week = ? AND verified = ? AND kickoff_at = ?", w.Season, w.Week, true, w.KickoffAt.UTC()).
-		Count(&n).Error
-	if err != nil {
-		return false, fmt.Errorf("check kickoff window: %w", err)
+		Find(&kickoffs).Error; err != nil {
+		return nil, fmt.Errorf("load window games: %w", err)
 	}
-	return n > 0, nil
+
+	type coveredGame struct {
+		TeamA   string
+		TeamB   string
+		Company string
+	}
+	q := a.DB.WithContext(ctx).Table("sleeper_projection_capture_games AS g").
+		Joins("JOIN sleeper_projection_captures AS c ON c.id = g.capture_id").
+		Where("c.season = ? AND c.target_week = ? AND c.captured_at >= ? AND c.captured_at < ?",
+			w.Season, w.Week, since.UTC(), w.KickoffAt.UTC()).
+		Where("g.replay_eligible = ? AND g.kickoff_at = ?", true, w.KickoffAt.UTC())
+	if len(companies) > 0 {
+		q = q.Select("DISTINCT g.team_a, g.team_b, p.company").
+			Joins("JOIN sleeper_player_projections AS p ON p.capture_id = g.capture_id AND p.game_id = g.game_id").
+			Where("p.row_kind = ? AND p.company IN ?", models.ProjectionRowKindProjection, companies)
+	} else {
+		companies = []string{""}
+		q = q.Select("DISTINCT g.team_a, g.team_b")
+	}
+	var rows []coveredGame
+	if err := q.Scan(&rows).Error; err != nil {
+		return nil, fmt.Errorf("load window coverage: %w", err)
+	}
+	covered := make(map[coveredGame]bool, len(rows))
+	for _, r := range rows {
+		covered[r] = true
+	}
+
+	missing := map[string]bool{}
+	for _, k := range kickoffs {
+		m := newMatchup(k.Team, k.Opponent)
+		for _, company := range companies {
+			if !covered[coveredGame{m.a, m.b, company}] {
+				missing[strings.TrimSpace(m.String()+" "+company)] = true
+			}
+		}
+	}
+	out := make([]string, 0, len(missing))
+	for m := range missing {
+		out = append(out, m)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// ListDueKickoffWindows returns verified windows that are within
+// PregameCaptureLead of kickoff, have not kicked off, and still have a game no
+// capture since the lead time has covered. Reading the schedule and captures
+// on every call means moved kickoffs and failed or stranded attempts need no
+// bookkeeping: the window is simply due, or not, on the next call.
+func (a *ProjectionActivities) ListDueKickoffWindows(ctx context.Context) ([]KickoffWindow, error) {
+	now := a.now()
+	windows, err := a.kickoffWindows(ctx, "kickoff_at > ? AND kickoff_at <= ?", now, now.Add(PregameCaptureLead))
+	if err != nil {
+		return nil, fmt.Errorf("list due kickoff windows: %w", err)
+	}
+	due := []KickoffWindow{}
+	for _, w := range windows {
+		missing, err := a.uncoveredGames(ctx, w, w.KickoffAt.Add(-PregameCaptureLead), nil)
+		if err != nil {
+			return nil, err
+		}
+		if len(missing) > 0 {
+			due = append(due, w)
+		}
+	}
+	return due, nil
 }
 
 // ReportProjectionHealth lists verified kickoff windows in the given weeks
-// that have passed without a capture taken within PregameCaptureMaxAge before
-// kickoff, and the age of the last published capture.
+// that have passed without every game being covered, for every configured
+// company, by a replay-eligible capture taken within PregameCaptureMaxAge
+// before kickoff. It also returns the age of the last published capture.
 func (a *ProjectionActivities) ReportProjectionHealth(ctx context.Context, params ProjectionHealthParams) (ProjectionHealth, error) {
 	now := a.now()
 	var h ProjectionHealth
-	var windows []KickoffWindow
-	err := a.DB.WithContext(ctx).Model(&models.NFLKickoff{}).
-		Select("DISTINCT season, week, kickoff_at").
-		Where("season = ? AND week IN ? AND verified = ? AND kickoff_at <= ?", params.Season, params.Weeks, true, now).
-		Order("kickoff_at").
-		Scan(&windows).Error
+	windows, err := a.kickoffWindows(ctx, "season = ? AND week IN ? AND kickoff_at <= ?", params.Season, params.Weeks, now)
 	if err != nil {
 		return h, fmt.Errorf("list past kickoff windows: %w", err)
 	}
 	for _, w := range windows {
-		var n int64
-		err := a.DB.WithContext(ctx).Model(&models.SleeperProjectionCapture{}).
-			Where("season = ? AND target_week = ? AND captured_at >= ? AND captured_at < ?",
-				w.Season, w.Week, w.KickoffAt.Add(-PregameCaptureMaxAge), w.KickoffAt).
-			Count(&n).Error
+		missing, err := a.uncoveredGames(ctx, w, w.KickoffAt.Add(-PregameCaptureMaxAge), a.Companies)
 		if err != nil {
-			return h, fmt.Errorf("check window coverage: %w", err)
+			return h, err
 		}
-		if n == 0 {
-			h.MissedWindows = append(h.MissedWindows, w)
+		if len(missing) > 0 {
+			h.MissedWindows = append(h.MissedWindows, MissedWindow{KickoffWindow: w, Games: missing})
 		}
 	}
 
@@ -552,20 +699,9 @@ func (a *ProjectionActivities) PruneProjectionCaptures(ctx context.Context) (int
 	return int64(len(ids)), nil
 }
 
-func boolPtr(b bool) *bool { return &b }
-
 func nonNil(s []string) []string {
 	if s == nil {
 		return []string{}
 	}
 	return s
-}
-
-func containsString(s []string, v string) bool {
-	for _, x := range s {
-		if x == v {
-			return true
-		}
-	}
-	return false
 }

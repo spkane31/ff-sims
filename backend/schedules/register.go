@@ -93,24 +93,27 @@ func Register(ctx context.Context, c client.Client, archiveEnabled bool) error {
 		return err
 	}
 
-	// Hourly: starts a durable timer per verified kickoff window that fires
-	// 60 minutes before kickoff. The capture itself is not tied to this cadence.
+	// Every five minutes: captures windows that are due. Kickoffs fall on
+	// five-minute marks, so the first due run is 60 minutes before kickoff.
+	// Overlap is allowed so a run stranded on a retired build cannot block the
+	// next one, and the short catchup window drops stale runs after an outage.
 	if err := upsert(ctx, c, client.ScheduleOptions{
-		ID: "sleeper-projections-pregame-dispatch-schedule",
+		ID: "sleeper-projections-pregame-schedule",
 		Spec: client.ScheduleSpec{
 			Calendars: []client.ScheduleCalendarSpec{
 				{
 					Hour:   []client.ScheduleRange{{Start: 0, End: 23}},
-					Minute: []client.ScheduleRange{{Start: 5}},
+					Minute: []client.ScheduleRange{{Start: 0, End: 59, Step: 5}},
 				},
 			},
 		},
 		Action: &client.ScheduleWorkflowAction{
-			Workflow:                 workflows.ProjectionPregameDispatcher,
+			Workflow:                 workflows.ProjectionPregameCapture,
 			TaskQueue:                workflows.TaskQueueProjections,
-			WorkflowExecutionTimeout: 10 * time.Minute,
+			WorkflowExecutionTimeout: 15 * time.Minute,
 		},
-		Overlap: enums.SCHEDULE_OVERLAP_POLICY_SKIP,
+		Overlap:       enums.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL,
+		CatchupWindow: 10 * time.Minute,
 	}); err != nil {
 		return err
 	}

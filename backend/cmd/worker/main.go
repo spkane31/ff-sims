@@ -115,13 +115,12 @@ func main() {
 	wsw.RegisterWorkflow(workflows.SyncWeekStats)
 	wsw.RegisterActivity(wsa)
 
-	// Projection worker: daily sweep, pregame dispatch/capture, manual capture
+	// Projection worker: daily sweep, pregame capture, manual capture
 	pjw := worker.New(c, workflows.TaskQueueProjections, worker.Options{
 		DeploymentOptions: deploymentOpts,
 		SysInfoProvider:   sysinfo.SysInfoProvider(),
 	})
 	pjw.RegisterWorkflow(workflows.ProjectionDailySweep)
-	pjw.RegisterWorkflow(workflows.ProjectionPregameDispatcher)
 	pjw.RegisterWorkflow(workflows.ProjectionPregameCapture)
 	pjw.RegisterWorkflow(workflows.ProjectionManualCapture)
 	pjw.RegisterActivity(pja)

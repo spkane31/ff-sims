@@ -113,6 +113,8 @@ func (e *NotFoundError) Error() string { return "sleeper: not found: " + e.URL }
 // projection row. It carries the player's status as of the response, so a
 // projection pull doubles as a status observation.
 type ProjectionPlayer struct {
+	// PlayerID is often omitted; when present it must match the row's.
+	PlayerID        string         `json:"player_id"`
 	Position        string         `json:"position"`
 	Team            FlexibleString `json:"team"`
 	InjuryStatus    FlexibleString `json:"injury_status"`

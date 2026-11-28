@@ -1,12 +1,10 @@
 package workflows
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 	"time"
 
-	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/log"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
@@ -19,17 +17,13 @@ import (
 // TaskQueueProjections serves Sleeper projection capture workflows.
 const TaskQueueProjections = "sleeper-projections"
 
-// pregameDispatchHorizon is how far ahead ProjectionPregameDispatcher looks
-// for verified kickoff windows to schedule captures for.
-const pregameDispatchHorizon = 36 * time.Hour
-
 // ProjectionSweepReport is returned by ProjectionDailySweep.
 type ProjectionSweepReport struct {
 	Season         string
 	CurrentWeek    int
 	Captures       []activities.ProjectionCaptureResult
 	FailedWeeks    []string
-	MissedWindows  []activities.KickoffWindow
+	MissedWindows  []activities.MissedWindow
 	LastCaptureAge time.Duration
 	Pruned         int64
 }
@@ -86,7 +80,7 @@ func ProjectionDailySweep(ctx workflow.Context) (ProjectionSweepReport, error) {
 	report.MissedWindows = health.MissedWindows
 	report.LastCaptureAge = health.LastCaptureAge
 	for _, w := range health.MissedWindows {
-		logger.Warn("missed pregame projection window", "season", w.Season, "week", w.Week, "kickoff", w.KickoffAt)
+		logger.Warn("missed pregame projection window", "season", w.Season, "week", w.Week, "kickoff", w.KickoffAt, "games", w.Games)
 	}
 	logger.Info("projection sweep health", "missed_windows", len(health.MissedWindows), "last_capture_age", health.LastCaptureAge)
 
@@ -102,86 +96,55 @@ func ProjectionDailySweep(ctx workflow.Context) (ProjectionSweepReport, error) {
 	return report, nil
 }
 
-// ProjectionPregameDispatcher runs hourly. It starts one ProjectionPregameCapture
-// per verified kickoff window in the next 36 hours, keyed by the window's
-// time, so repeat dispatches never double-schedule a window and a moved
-// kickoff gets a fresh run while the old run finds its window gone.
-func ProjectionPregameDispatcher(ctx workflow.Context) (int, error) {
+// PregameCaptureReport is returned by ProjectionPregameCapture.
+type PregameCaptureReport struct {
+	Captures      []activities.ProjectionCaptureResult
+	FailedWindows []string
+}
+
+// ProjectionPregameCapture runs every five minutes and captures each window
+// that is due: within 60 minutes of kickoff and not yet covered. It never
+// waits for a window. Workers pin executions to their build and a deploy stops
+// the old build, so a run sleeping toward kickoff would be stranded; here the
+// next run, on whichever build is current, finds the window still due.
+func ProjectionPregameCapture(ctx workflow.Context) (PregameCaptureReport, error) {
 	pa := &activities.ProjectionActivities{}
-	actCtx := workflow.WithActivityOptions(ctx, defaultActivityOptions)
+	opts := defaultActivityOptions
+	opts.StartToCloseTimeout = 5 * time.Minute
+	actCtx := workflow.WithActivityOptions(ctx, opts)
 	logger := workflow.GetLogger(ctx)
 
+	var report PregameCaptureReport
 	var windows []activities.KickoffWindow
-	if err := workflow.ExecuteActivity(actCtx, pa.ListUpcomingKickoffWindows, activities.ListKickoffWindowsParams{Horizon: pregameDispatchHorizon}).Get(ctx, &windows); err != nil {
-		return 0, err
+	if err := workflow.ExecuteActivity(actCtx, pa.ListDueKickoffWindows).Get(ctx, &windows); err != nil {
+		return report, err
 	}
-	started := 0
+	runID := workflow.GetInfo(ctx).WorkflowExecution.RunID
 	for _, w := range windows {
-		childCtx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{
-			WorkflowID:            PregameCaptureWorkflowID(w),
-			TaskQueue:             TaskQueueProjections,
-			ParentClosePolicy:     enumspb.PARENT_CLOSE_POLICY_ABANDON,
-			WorkflowIDReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE,
-		})
-		f := workflow.ExecuteChildWorkflow(childCtx, ProjectionPregameCapture, w)
-		if err := f.GetChildWorkflowExecution().Get(ctx, nil); err != nil {
-			var already *temporal.ChildWorkflowExecutionAlreadyStartedError
-			if errors.As(err, &already) {
-				continue
-			}
-			return started, fmt.Errorf("start pregame capture for %s: %w", PregameCaptureWorkflowID(w), err)
+		kickoff := w.KickoffAt.UTC()
+		var res activities.ProjectionCaptureResult
+		err := workflow.ExecuteActivity(actCtx, pa.CaptureProjections, activities.CaptureProjectionsParams{
+			CaptureKey:    fmt.Sprintf("%s:%d", runID, kickoff.Unix()),
+			Season:        w.Season,
+			Week:          w.Week,
+			CurrentWeek:   w.Week,
+			Trigger:       models.ProjectionTriggerPregame,
+			WindowKickoff: &kickoff,
+		}).Get(ctx, &res)
+		if err != nil {
+			logger.Error("pregame projection capture failed", "season", w.Season, "week", w.Week, "kickoff", kickoff, "error", err)
+			report.FailedWindows = append(report.FailedWindows, fmt.Sprintf("%s: %v", kickoff.Format(time.RFC3339), err))
+			continue
 		}
-		logger.Info("scheduled pregame projection capture", "season", w.Season, "week", w.Week, "kickoff", w.KickoffAt)
-		started++
+		logCapture(logger, res)
+		report.Captures = append(report.Captures, res)
 	}
-	return started, nil
-}
-
-// PregameCaptureWorkflowID names the pregame capture run for a kickoff window.
-func PregameCaptureWorkflowID(w activities.KickoffWindow) string {
-	return fmt.Sprintf("sleeper-projections-pregame-%s-w%d-%d", w.Season, w.Week, w.KickoffAt.Unix())
-}
-
-// ProjectionPregameCapture sleeps until 60 minutes before the window's
-// kickoff, confirms the window is still verified at that time, and captures
-// the window's week.
-func ProjectionPregameCapture(ctx workflow.Context, w activities.KickoffWindow) (activities.ProjectionCaptureResult, error) {
-	pa := &activities.ProjectionActivities{}
-	actCtx := workflow.WithActivityOptions(ctx, defaultActivityOptions)
-	logger := workflow.GetLogger(ctx)
-
-	if wait := w.KickoffAt.Add(-activities.PregameCaptureLead).Sub(workflow.Now(ctx)); wait > 0 {
-		if err := workflow.Sleep(ctx, wait); err != nil {
-			return activities.ProjectionCaptureResult{}, err
-		}
+	if len(report.FailedWindows) > 0 {
+		return report, temporal.NewApplicationError(
+			"pregame projection capture failed for windows: "+strings.Join(report.FailedWindows, "; "),
+			"ProjectionCaptureFailed", report)
 	}
-
-	var confirmed bool
-	if err := workflow.ExecuteActivity(actCtx, pa.KickoffWindowConfirmed, w).Get(ctx, &confirmed); err != nil {
-		return activities.ProjectionCaptureResult{}, err
-	}
-	res := activities.ProjectionCaptureResult{Season: w.Season, Week: w.Week, Trigger: models.ProjectionTriggerPregame}
-	if !confirmed {
-		res.Skipped = true
-		res.SkipReason = "kickoff window no longer verified; replaced or withdrawn"
-		logger.Warn("pregame projection window replaced", "season", w.Season, "week", w.Week, "kickoff", w.KickoffAt)
-		return res, nil
-	}
-
-	kickoff := w.KickoffAt.UTC()
-	err := workflow.ExecuteActivity(actCtx, pa.CaptureProjections, activities.CaptureProjectionsParams{
-		CaptureKey:    workflow.GetInfo(ctx).WorkflowExecution.RunID,
-		Season:        w.Season,
-		Week:          w.Week,
-		CurrentWeek:   w.Week,
-		Trigger:       models.ProjectionTriggerPregame,
-		WindowKickoff: &kickoff,
-	}).Get(ctx, &res)
-	if err != nil {
-		return res, err
-	}
-	logCapture(logger, res)
-	return res, nil
+	return report, nil
 }
 
 // ManualCaptureParams selects the week for ProjectionManualCapture. Empty

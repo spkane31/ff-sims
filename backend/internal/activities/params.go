@@ -181,8 +181,11 @@ type KickoffWindow struct {
 	KickoffAt time.Time `gorm:"column:kickoff_at"`
 }
 
-type ListKickoffWindowsParams struct {
-	Horizon time.Duration
+// MissedWindow is a past window with the games (and the company, when one is
+// required) that had no replay-eligible pregame forecast.
+type MissedWindow struct {
+	KickoffWindow
+	Games []string
 }
 
 type ProjectionHealthParams struct {
@@ -192,7 +195,7 @@ type ProjectionHealthParams struct {
 
 // ProjectionHealth reports missed pregame windows and capture freshness.
 type ProjectionHealth struct {
-	MissedWindows  []KickoffWindow
+	MissedWindows  []MissedWindow
 	LastCaptureAt  *time.Time
 	LastCaptureAge time.Duration
 }

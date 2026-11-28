@@ -40,7 +40,7 @@ func TestRegisterRetiresDraftSchedule(t *testing.T) {
 				require.Empty(t, created)
 			} else {
 				require.NoError(t, err)
-				require.ElementsMatch(t, []string{"sleeper-player-sync-schedule", "sleeper-week-stats-schedule", "sleeper-projections-daily-sweep-schedule", "sleeper-projections-pregame-dispatch-schedule", "sleeper-adp-rollup-schedule"}, created)
+				require.ElementsMatch(t, []string{"sleeper-player-sync-schedule", "sleeper-week-stats-schedule", "sleeper-projections-daily-sweep-schedule", "sleeper-projections-pregame-schedule", "sleeper-adp-rollup-schedule"}, created)
 			}
 			h.AssertCalled(t, "Pause", mock.Anything, mock.Anything)
 		})

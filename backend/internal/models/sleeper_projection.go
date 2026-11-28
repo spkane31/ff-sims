@@ -3,6 +3,7 @@ package models
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"gorm.io/gorm"
@@ -17,16 +18,16 @@ const (
 
 // Week phases a capture can be taken in, judged against nfl_kickoffs.
 const (
-	// WeekPhasePregame: every game has a verified kickoff after capture time.
+	// WeekPhasePregame: the slate is complete and no game has kicked off.
 	WeekPhasePregame = "pregame"
-	// WeekPhaseInProgress: some verified kickoffs have passed. Rows are
-	// replayable only for games whose kickoff follows capture time.
+	// WeekPhaseInProgress: the slate is complete and some games have kicked
+	// off. Rows are replayable only for games whose kickoff follows capture time.
 	WeekPhaseInProgress = "in_progress"
-	// WeekPhaseFuture: a later week without full verified kickoffs. Replay
+	// WeekPhaseFuture: a later week without a complete verified slate. Replay
 	// eligibility stays unset until compared with verified kickoffs.
 	WeekPhaseFuture = "future"
-	// WeekPhaseUnverified: the current or a past week without full verified
-	// kickoffs. Not published for replay.
+	// WeekPhaseUnverified: the current or a past week without a complete
+	// verified slate. Not published for replay.
 	WeekPhaseUnverified = "unverified"
 )
 
@@ -35,6 +36,15 @@ const (
 	ProjectionRowKindProjection   = "projection"
 	ProjectionRowKindMetadataOnly = "metadata_only"
 )
+
+// NFLTeams are the Sleeper codes of all 32 NFL teams. A week's slate is
+// complete only when each has a verified game or a bye.
+var NFLTeams = []string{
+	"ARI", "ATL", "BAL", "BUF", "CAR", "CHI", "CIN", "CLE",
+	"DAL", "DEN", "DET", "GB", "HOU", "IND", "JAX", "KC",
+	"LAC", "LAR", "LV", "MIA", "MIN", "NE", "NO", "NYG",
+	"NYJ", "PHI", "PIT", "SEA", "SF", "TB", "TEN", "WAS",
+}
 
 // NFLKickoff is one team's kickoff for a week, supplied by an operator from
 // the official NFL schedule until validated schedule revisions exist.
@@ -50,6 +60,17 @@ type NFLKickoff struct {
 }
 
 func (NFLKickoff) TableName() string { return "nfl_kickoffs" }
+
+// NFLTeamBye records that a team is confirmed to have no game in a week.
+type NFLTeamBye struct {
+	Season    string    `gorm:"primaryKey;column:season"`
+	Week      int       `gorm:"primaryKey;column:week"`
+	Team      string    `gorm:"primaryKey;column:team"`
+	Source    string    `gorm:"column:source"`
+	UpdatedAt time.Time `gorm:"column:updated_at;autoUpdateTime"`
+}
+
+func (NFLTeamBye) TableName() string { return "nfl_team_byes" }
 
 // SleeperProjectionCapture is one published projection pull for a week.
 type SleeperProjectionCapture struct {
@@ -73,10 +94,13 @@ type SleeperProjectionCapture struct {
 func (SleeperProjectionCapture) TableName() string { return "sleeper_projection_captures" }
 
 // SleeperProjectionCaptureGame records the kickoff cutoff a capture's game was
-// judged against.
+// judged against. TeamA and TeamB (alphabetical) are set only when the game ID
+// matches exactly one verified matchup; only such games can be replay-eligible.
 type SleeperProjectionCaptureGame struct {
 	CaptureID       int64      `gorm:"primaryKey;column:capture_id"`
 	GameID          string     `gorm:"primaryKey;column:game_id"`
+	TeamA           string     `gorm:"column:team_a"`
+	TeamB           string     `gorm:"column:team_b"`
 	KickoffAt       *time.Time `gorm:"column:kickoff_at"`
 	KickoffVerified bool       `gorm:"column:kickoff_verified"`
 	ReplayEligible  *bool      `gorm:"column:replay_eligible"`
@@ -122,30 +146,44 @@ func (SleeperPlayerStatusObservation) TableName() string { return "sleeper_playe
 // provider, since rows from different companies are not interchangeable.
 var ErrProjectionCompanyRequired = errors.New("projection query requires a company")
 
-// ReplayProjections returns company's projection rows for season/week from
-// the latest replay-eligible capture taken before asOf, keeping only rows
-// whose game had a verified kickoff after that capture. It returns nil when no
-// eligible capture exists.
+// replayProjectionsSQL picks, for each matchup, the latest capture whose game
+// was still replay-eligible and for which the company published a projection.
+const replayProjectionsSQL = `
+WITH ranked AS (
+	SELECT g.capture_id, g.game_id,
+		ROW_NUMBER() OVER (PARTITION BY g.team_a, g.team_b ORDER BY c.captured_at DESC, c.id DESC) AS rn
+	FROM sleeper_projection_capture_games g
+	JOIN sleeper_projection_captures c ON c.id = g.capture_id
+	WHERE c.season = @season AND c.target_week = @week AND c.captured_at < @asOf
+		AND g.replay_eligible = @yes
+		AND EXISTS (
+			SELECT 1 FROM sleeper_player_projections x
+			WHERE x.capture_id = g.capture_id AND x.game_id = g.game_id
+				AND x.company = @company AND x.row_kind = @projection
+		)
+)
+SELECT p.*
+FROM ranked r
+JOIN sleeper_player_projections p ON p.capture_id = r.capture_id AND p.game_id = r.game_id
+WHERE r.rn = 1 AND p.company = @company
+ORDER BY p.sleeper_player_id`
+
+// ReplayProjections returns company's rows for season/week as they stood
+// before asOf. Each game uses its own latest capture that preceded its
+// verified kickoff and holds a projection from company, so a newer capture
+// taken after an early game, or missing the company, does not hide the
+// forecasts an older one holds.
 func ReplayProjections(db *gorm.DB, season string, week int, company string, asOf time.Time) ([]SleeperPlayerProjection, error) {
 	if company == "" {
 		return nil, ErrProjectionCompanyRequired
 	}
-	var capture SleeperProjectionCapture
-	err := db.Where("season = ? AND target_week = ? AND replay_eligible = ? AND captured_at < ?", season, week, true, asOf).
-		Order("captured_at DESC").
-		First(&capture).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
 	var rows []SleeperPlayerProjection
-	err = db.Table("sleeper_player_projections AS p").
-		Select("p.*").
-		Joins("JOIN sleeper_projection_capture_games AS g ON g.capture_id = p.capture_id AND g.game_id = p.game_id").
-		Where("p.capture_id = ? AND p.company = ? AND g.replay_eligible = ?", capture.ID, company, true).
-		Order("p.sleeper_player_id").
-		Find(&rows).Error
-	return rows, err
+	err := db.Raw(replayProjectionsSQL, map[string]any{
+		"season": season, "week": week, "asOf": asOf.UTC(), "yes": true,
+		"company": company, "projection": ProjectionRowKindProjection,
+	}).Scan(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("replay projections: %w", err)
+	}
+	return rows, nil
 }

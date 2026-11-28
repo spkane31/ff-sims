@@ -21,6 +21,7 @@ func newProjectionTestDB(t *testing.T) *gorm.DB {
 	db := newTestDB(t)
 	if err := db.AutoMigrate(
 		&models.NFLKickoff{},
+		&models.NFLTeamBye{},
 		&models.SleeperProjectionCapture{},
 		&models.SleeperProjectionCaptureGame{},
 		&models.SleeperPlayerProjection{},
@@ -32,6 +33,11 @@ func newProjectionTestDB(t *testing.T) *gorm.DB {
 }
 
 type projRow map[string]any
+
+var slateOpponents = map[string]string{
+	"GB": "DET", "DET": "GB", "DAL": "SEA", "SEA": "DAL",
+	"KC": "DEN", "DEN": "KC", "NYG": "PHI", "PHI": "NYG",
+}
 
 func projectionRow(player, company, position, team, gameID string, stats map[string]any) projRow {
 	r := projRow{
@@ -45,6 +51,10 @@ func projectionRow(player, company, position, team, gameID string, stats map[str
 	}
 	if team != "" {
 		r["team"] = team
+		// Sleeper leaves opponent null on metadata-only rows.
+		if _, metadataOnly := stats["adp_dd_ppr"]; !metadataOnly {
+			r["opponent"] = slateOpponents[team]
+		}
 	}
 	if gameID != "" {
 		r["game_id"] = gameID
@@ -78,10 +88,20 @@ var (
 	mon     = time.Date(2026, 12, 8, 1, 15, 0, 0, time.UTC)  // Mon 20:15 ET
 )
 
-// seedSplitSlate schedules a week with Thursday, Sunday early, Sunday late
-// and Monday games.
+// seedSplitSlate schedules a complete week: Thursday, Sunday early, Sunday
+// late and Monday games, with every other team on bye.
 func seedSplitSlate(t *testing.T, db *gorm.DB, verified bool) {
 	t.Helper()
+	playing := map[string]bool{}
+	defer func() {
+		for _, team := range models.NFLTeams {
+			if !playing[team] {
+				if err := db.Create(&models.NFLTeamBye{Season: "2026", Week: 13, Team: team, Source: "test"}).Error; err != nil {
+					t.Fatalf("seed bye: %v", err)
+				}
+			}
+		}
+	}()
 	for _, g := range []struct {
 		away, home string
 		at         time.Time
@@ -91,6 +111,7 @@ func seedSplitSlate(t *testing.T, db *gorm.DB, verified bool) {
 		{"KC", "DEN", sunLate},
 		{"NYG", "PHI", mon},
 	} {
+		playing[g.away], playing[g.home] = true, true
 		for _, k := range []models.NFLKickoff{
 			{Season: "2026", Week: 13, Team: g.away, Opponent: g.home, KickoffAt: g.at, Verified: verified, Source: "test"},
 			{Season: "2026", Week: 13, Team: g.home, Opponent: g.away, KickoffAt: g.at, Verified: verified, Source: "test"},
@@ -338,7 +359,7 @@ func TestCaptureProjections_WithoutVerifiedSchedule(t *testing.T) {
 	if current.WeekPhase != models.WeekPhaseUnverified || current.ReplayEligible == nil || *current.ReplayEligible {
 		t.Errorf("current week without verified kickoffs must not be replay-eligible: %+v", current)
 	}
-	if !strings.Contains(current.ReplayNote, "missing verified kickoff") {
+	if !strings.Contains(current.ReplayNote, "no verified game or bye for") {
 		t.Errorf("expected reason, got %q", current.ReplayNote)
 	}
 	if got, _ := models.ReplayProjections(db, "2026", 13, "rotowire", mon); got != nil {
@@ -442,30 +463,256 @@ func TestPruneProjectionCaptures_KeepsReplayEligible(t *testing.T) {
 	}
 }
 
-func TestKickoffWindows_ListAndConfirm(t *testing.T) {
+func TestListDueKickoffWindows_FollowsScheduleAndCoverage(t *testing.T) {
 	db := newProjectionTestDB(t)
 	seedSplitSlate(t, db, true)
-	db.Create(&models.NFLKickoff{Season: "2026", Week: 13, Team: "LV", Opponent: "LAC", KickoffAt: sunLate.Add(time.Hour), Verified: false, Source: "test"})
-	pa := &activities.ProjectionActivities{DB: db, Now: func() time.Time { return thu.Add(time.Minute) }}
+	ctx := context.Background()
+	srv := projectionServer(t, slateRows(), nil)
+	partial := projectionServer(t, slateRows()[2:], nil) // no Thursday game
+	dueAt := func(now time.Time) []activities.KickoffWindow {
+		t.Helper()
+		due, err := newProjectionActivities(db, srv, now).ListDueKickoffWindows(ctx)
+		if err != nil {
+			t.Fatalf("ListDueKickoffWindows: %v", err)
+		}
+		return due
+	}
+	wantDue := func(when string, now time.Time, want int) {
+		t.Helper()
+		if due := dueAt(now); len(due) != want {
+			t.Errorf("%s: due %+v, want %d", when, due, want)
+		}
+	}
 
-	windows, err := pa.ListUpcomingKickoffWindows(context.Background(), activities.ListKickoffWindowsParams{Horizon: 4 * 24 * time.Hour})
+	wantDue("61 minutes out", thu.Add(-61*time.Minute), 0)
+	wantDue("60 minutes out", thu.Add(-60*time.Minute), 1)
+	wantDue("at kickoff", thu, 0)
+
+	// An earlier sweep does not replace the scheduled pregame fetch.
+	if _, err := newProjectionActivities(db, srv, thu.Add(-90*time.Minute)).CaptureProjections(ctx, captureParams("sweep", 13, 13)); err != nil {
+		t.Fatal(err)
+	}
+	wantDue("after an earlier sweep", thu.Add(-60*time.Minute), 1)
+
+	// A capture without the window's game leaves it due for the next run.
+	if _, err := newProjectionActivities(db, partial, thu.Add(-60*time.Minute)).CaptureProjections(ctx, captureParams("partial", 13, 13)); err != nil {
+		t.Fatal(err)
+	}
+	wantDue("after a partial capture", thu.Add(-55*time.Minute), 1)
+
+	if _, err := newProjectionActivities(db, srv, thu.Add(-55*time.Minute)).CaptureProjections(ctx, captureParams("full", 13, 13)); err != nil {
+		t.Fatal(err)
+	}
+	wantDue("after a covering capture", thu.Add(-50*time.Minute), 0)
+
+	// The kickoff moves: the old coverage no longer counts.
+	moved := thu.Add(30 * time.Minute)
+	db.Model(&models.NFLKickoff{}).Where("team IN ?", []string{"GB", "DET"}).Update("kickoff_at", moved)
+	if due := dueAt(thu.Add(-30 * time.Minute)); len(due) != 1 || !due[0].KickoffAt.Equal(moved) {
+		t.Errorf("after kickoff moved: due %+v, want %s", due, moved)
+	}
+
+	db.Model(&models.NFLKickoff{}).Where("team IN ?", []string{"GB", "DET"}).Update("verified", false)
+	wantDue("provisional kickoff", thu.Add(-30*time.Minute), 0)
+}
+
+func replayIDs(t *testing.T, db *gorm.DB, company string, asOf time.Time) map[string]float64 {
+	t.Helper()
+	rows, err := models.ReplayProjections(db, "2026", 13, company, asOf)
 	if err != nil {
-		t.Fatalf("list: %v", err)
+		t.Fatalf("ReplayProjections: %v", err)
 	}
-	var got []time.Time
-	for _, w := range windows {
-		got = append(got, w.KickoffAt)
+	got := map[string]float64{}
+	for _, r := range rows {
+		if r.PtsPPR != nil {
+			got[r.SleeperPlayerID] = *r.PtsPPR
+		}
 	}
-	if len(got) != 3 || !got[0].Equal(sunEarl) || !got[1].Equal(sunLate) || !got[2].Equal(mon) {
-		t.Errorf("windows %v, want distinct verified Sunday early, Sunday late, Monday", got)
+	return got
+}
+
+func TestCaptureProjections_ConflictingGameIdentityIsNotReplayable(t *testing.T) {
+	// GB played Thursday. Each case tries to get a Sunday-afternoon capture
+	// to treat a conflicting game as not yet started.
+	stats := map[string]any{"pts_ppr": 33.0, "pass_yd": 300.0}
+	for name, tc := range map[string]struct {
+		rows   func() []projRow
+		slate  func(*gorm.DB)
+		gameID string
+	}{
+		"started team carries a later game's ID": {
+			rows: func() []projRow {
+				return append([]projRow{projectionRow("leak", "rotowire", "QB", "GB", "g-mon", stats)}, slateRows()...)
+			},
+			gameID: "g-mon",
+		},
+		"row names a different opponent": {
+			rows: func() []projRow {
+				r := projectionRow("leak", "rotowire", "QB", "PHI", "g-mon", stats)
+				r["opponent"] = "GB"
+				return append(slateRows(), r)
+			},
+			gameID: "g-mon",
+		},
+		"row has no team": {
+			rows: func() []projRow {
+				return append(slateRows(), projectionRow("leak", "rotowire", "QB", "", "g-mon", stats))
+			},
+			gameID: "g-mon",
+		},
+		"two IDs for one matchup": {
+			rows: func() []projRow {
+				return append(slateRows(), projectionRow("leak", "rotowire", "QB", "PHI", "g-mon-2", stats))
+			},
+			gameID: "g-mon-2",
+		},
+		"teams disagree on kickoff": {
+			rows: func() []projRow {
+				return append(slateRows(), projectionRow("leak", "rotowire", "QB", "PHI", "g-mon", stats))
+			},
+			slate: func(db *gorm.DB) {
+				db.Model(&models.NFLKickoff{}).Where("team = ?", "NYG").Update("kickoff_at", mon.Add(time.Hour))
+			},
+			gameID: "g-mon",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := newProjectionTestDB(t)
+			seedSplitSlate(t, db, true)
+			if tc.slate != nil {
+				tc.slate(db)
+			}
+			pa := newProjectionActivities(db, projectionServer(t, tc.rows(), nil), sunEarl.Add(90*time.Minute))
+			if _, err := pa.CaptureProjections(context.Background(), captureParams("k", 13, 13)); err != nil {
+				t.Fatalf("CaptureProjections: %v", err)
+			}
+			var g models.SleeperProjectionCaptureGame
+			if err := db.Where("game_id = ?", tc.gameID).First(&g).Error; err != nil {
+				t.Fatalf("load game: %v", err)
+			}
+			if g.ReplayEligible == nil || *g.ReplayEligible {
+				t.Errorf("conflicting game is replay-eligible: %+v", g)
+			}
+			if _, ok := replayIDs(t, db, "rotowire", mon)["leak"]; ok {
+				t.Error("conflicting forecast reached replay")
+			}
+		})
+	}
+}
+
+func TestCaptureProjections_PartialFeedDoesNotSkipUnfinishedWeek(t *testing.T) {
+	db := newProjectionTestDB(t)
+	seedSplitSlate(t, db, true)
+	pa := newProjectionActivities(db, projectionServer(t, slateRows()[:2], nil), thu.Add(12*time.Hour))
+
+	res, err := pa.CaptureProjections(context.Background(), captureParams("k", 13, 13))
+	if err != nil {
+		t.Fatalf("CaptureProjections: %v", err)
+	}
+	if res.Skipped || res.WeekPhase != models.WeekPhaseInProgress {
+		t.Fatalf("Thursday-only feed must not finish a week with Sunday and Monday games: %+v", res)
+	}
+	if res.ReplayEligible == nil || *res.ReplayEligible {
+		t.Errorf("capture with only started games must not be replay-eligible: %+v", res)
+	}
+}
+
+func TestCaptureProjections_IncompleteSlateNeverFinishesWeek(t *testing.T) {
+	db := newProjectionTestDB(t)
+	seedSplitSlate(t, db, true)
+	db.Where("team IN ?", []string{"NYG", "PHI"}).Delete(&models.NFLKickoff{})
+	// Neither the feed nor the slate mentions the Monday game.
+	pa := newProjectionActivities(db, projectionServer(t, slateRows()[:7], nil), sunLate.Add(time.Hour))
+
+	res, err := pa.CaptureProjections(context.Background(), captureParams("k", 13, 13))
+	if err != nil {
+		t.Fatalf("CaptureProjections: %v", err)
+	}
+	if res.Skipped || res.WeekPhase != models.WeekPhaseUnverified {
+		t.Fatalf("week with unaccounted teams must be unverified, not finished: %+v", res)
+	}
+}
+
+func TestReportProjectionHealth_RequiresEligibleCoverageAtKickoff(t *testing.T) {
+	metadataOnly := slateRows()
+	for _, r := range metadataOnly[:2] {
+		r["stats"] = map[string]any{"adp_dd_ppr": 1000.0}
+	}
+	for name, tc := range map[string]struct {
+		rows       []projRow
+		wantMissed int
+	}{
+		"covered":                      {rows: slateRows(), wantMissed: 0},
+		"game absent from capture":     {rows: slateRows()[2:], wantMissed: 1},
+		"game has only metadata rows":  {rows: metadataOnly, wantMissed: 1},
+		"game ID conflicts with slate": {rows: append(slateRows(), projectionRow("x", "rotowire", "QB", "PHI", "g-thu", map[string]any{"pts_ppr": 1.0})), wantMissed: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := newProjectionTestDB(t)
+			seedSplitSlate(t, db, true)
+			pa := newProjectionActivities(db, projectionServer(t, tc.rows, nil), thu.Add(-time.Hour))
+			pa.Companies = []string{"rotowire"}
+			if _, err := pa.CaptureProjections(context.Background(), captureParams("k", 13, 13)); err != nil {
+				t.Fatalf("CaptureProjections: %v", err)
+			}
+			pa.Now = func() time.Time { return thu.Add(time.Hour) }
+			health, err := pa.ReportProjectionHealth(context.Background(), activities.ProjectionHealthParams{Season: "2026", Weeks: []int{13}})
+			if err != nil {
+				t.Fatalf("ReportProjectionHealth: %v", err)
+			}
+			if len(health.MissedWindows) != tc.wantMissed {
+				t.Errorf("missed windows %+v, want %d", health.MissedWindows, tc.wantMissed)
+			}
+		})
+	}
+}
+
+func TestReplayProjections_PicksLatestEligibleCapturePerGameAndCompany(t *testing.T) {
+	db := newProjectionTestDB(t)
+	seedSplitSlate(t, db, true)
+	ctx := context.Background()
+
+	early := newProjectionActivities(db, projectionServer(t, slateRows(), nil), thu.Add(-time.Hour))
+	if _, err := early.CaptureProjections(ctx, captureParams("thu", 13, 13)); err != nil {
+		t.Fatalf("Thursday capture: %v", err)
+	}
+	// Sunday's capture rewrites Thursday's forecast after the game, revises a
+	// Sunday player, and no longer carries numberfire.
+	revised := append(slateRows()[:3:3], slateRows()[4:]...)
+	revised[0]["stats"] = map[string]any{"pts_ppr": 99.0}
+	revised[2]["stats"] = map[string]any{"pts_ppr": 30.0}
+	late := newProjectionActivities(db, projectionServer(t, revised, nil), sunEarl.Add(-time.Hour))
+	if _, err := late.CaptureProjections(ctx, captureParams("sun", 13, 13)); err != nil {
+		t.Fatalf("Sunday capture: %v", err)
 	}
 
-	ok, err := pa.KickoffWindowConfirmed(context.Background(), activities.KickoffWindow{Season: "2026", Week: 13, KickoffAt: sunLate})
-	if err != nil || !ok {
-		t.Errorf("expected Sunday late window confirmed, got %v %v", ok, err)
+	rw := replayIDs(t, db, "rotowire", mon)
+	if rw["gb1"] != 20.5 {
+		t.Errorf("gb1 = %v, want Thursday's pregame 20.5", rw["gb1"])
 	}
-	ok, err = pa.KickoffWindowConfirmed(context.Background(), activities.KickoffWindow{Season: "2026", Week: 13, KickoffAt: sunLate.Add(time.Hour)})
-	if err != nil || ok {
-		t.Errorf("provisional/moved window must not be confirmed, got %v %v", ok, err)
+	if rw["sea1"] != 30 {
+		t.Errorf("sea1 = %v, want Sunday's revised 30", rw["sea1"])
+	}
+	if nf := replayIDs(t, db, "numberfire", mon); nf["sea1"] != 25 {
+		t.Errorf("numberfire sea1 = %v, want 25 from its latest capture", nf["sea1"])
+	}
+	if got := replayIDs(t, db, "rotowire", thu); got["sea1"] != 28.43 {
+		t.Errorf("as of Thursday sea1 = %v, want 28.43", got["sea1"])
+	}
+}
+
+func TestCaptureProjections_NestedPlayerIDMustAgree(t *testing.T) {
+	for nested, wantErr := range map[string]bool{"gb1": false, "other": true} {
+		t.Run(nested, func(t *testing.T) {
+			db := newProjectionTestDB(t)
+			seedSplitSlate(t, db, true)
+			rows := slateRows()
+			rows[0]["player"].(map[string]any)["player_id"] = nested
+			pa := newProjectionActivities(db, projectionServer(t, rows, nil), thu.Add(-time.Hour))
+			_, err := pa.CaptureProjections(context.Background(), captureParams("k", 13, 13))
+			if (err != nil) != wantErr {
+				t.Fatalf("nested player_id %q: err=%v, want error %v", nested, err, wantErr)
+			}
+		})
 	}
 }
