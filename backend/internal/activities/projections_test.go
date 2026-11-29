@@ -244,6 +244,54 @@ func TestCaptureProjections_PregamePreservesRowKindsAndStatuses(t *testing.T) {
 	}
 }
 
+// Sleeper's position[] filter matches fantasy_positions, so it returns players
+// such as Travis Hunter (DB, eligible at WR) and fullbacks (eligible at RB).
+// Both their projections and their status must be kept.
+func TestCaptureProjections_KeepsPlayersEligibleByFantasyPositions(t *testing.T) {
+	db := newProjectionTestDB(t)
+	seedSplitSlate(t, db, true)
+	withEligibility := func(r projRow, positions ...string) projRow {
+		r["player"].(map[string]any)["fantasy_positions"] = positions
+		return r
+	}
+	rows := append(slateRows(),
+		withEligibility(projectionRow("hunter", "rotowire", "DB", "SEA", "g-early", map[string]any{"pts_ppr": 3.36, "rec": 1.0}), "DB", "WR"),
+		withEligibility(projectionRow("fullback", "rotowire", "FB", "DAL", "g-early", map[string]any{"pts_ppr": 0.83, "rush_yd": 2.0}), "RB"),
+		withEligibility(projectionRow("corner", "rotowire", "CB", "SEA", "g-early", map[string]any{"idp_tkl": 4.0}), "DB"),
+	)
+	pa := newProjectionActivities(db, projectionServer(t, rows, nil), thu.Add(-3*time.Hour))
+
+	res, err := pa.CaptureProjections(context.Background(), captureParams("run-1:13", 13, 13))
+	if err != nil {
+		t.Fatalf("CaptureProjections: %v", err)
+	}
+	if res.Rows != 12 || res.StatusObservations != 11 {
+		t.Errorf("rows=%d status=%d, want 12/11", res.Rows, res.StatusObservations)
+	}
+	for id, want := range map[string]struct {
+		position string
+		pts      float64
+	}{"hunter": {"DB", 3.36}, "fullback": {"FB", 0.83}} {
+		var p models.SleeperPlayerProjection
+		if err := db.Where("sleeper_player_id = ?", id).First(&p).Error; err != nil {
+			t.Errorf("%s projection not stored: %v", id, err)
+			continue
+		}
+		if p.Position != want.position || p.PtsPPR == nil || *p.PtsPPR != want.pts {
+			t.Errorf("%s projection %+v, want position %s and %v points", id, p, want.position, want.pts)
+		}
+		var o models.SleeperPlayerStatusObservation
+		if err := db.Where("sleeper_player_id = ?", id).First(&o).Error; err != nil {
+			t.Errorf("%s status not stored: %v", id, err)
+		}
+	}
+	var corners int64
+	db.Model(&models.SleeperPlayerProjection{}).Where("sleeper_player_id = ?", "corner").Count(&corners)
+	if corners != 0 {
+		t.Error("player with no fantasy eligibility was stored")
+	}
+}
+
 func TestCaptureProjections_SkipsWeekAfterPostMNFRewrite(t *testing.T) {
 	db := newProjectionTestDB(t)
 	seedSplitSlate(t, db, true)

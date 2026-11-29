@@ -94,10 +94,13 @@ type Player struct {
 	YahooID  FlexibleString `json:"yahoo_id"`
 	FullName string         `json:"full_name"`
 	Position string         `json:"position"`
-	Team     string         `json:"team"`
-	Age      int            `json:"age"`
-	YearsExp int            `json:"years_exp"`
-	Active   *bool          `json:"active"`
+	// FantasyPositions lists every position the player is eligible at, which
+	// may not include Position (a fullback is FB but eligible at RB).
+	FantasyPositions []string `json:"fantasy_positions"`
+	Team             string   `json:"team"`
+	Age              int      `json:"age"`
+	YearsExp         int      `json:"years_exp"`
+	Active           *bool    `json:"active"`
 	PlayerAvailability
 }
 
@@ -151,9 +154,11 @@ func (e *NotFoundError) Error() string { return "sleeper: not found: " + e.URL }
 // projection pull doubles as a status observation.
 type ProjectionPlayer struct {
 	// PlayerID is often omitted; when present it must match the row's.
-	PlayerID string         `json:"player_id"`
-	Position string         `json:"position"`
-	Team     FlexibleString `json:"team"`
+	PlayerID string `json:"player_id"`
+	Position string `json:"position"`
+	// FantasyPositions is what the endpoint's position[] filter matches.
+	FantasyPositions []string       `json:"fantasy_positions"`
+	Team             FlexibleString `json:"team"`
 	PlayerAvailability
 }
 
