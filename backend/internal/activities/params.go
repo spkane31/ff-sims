@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"backend/internal/models"
+	"backend/internal/playerstatus"
 )
 
 type ClaimLeaguesForDraftsParams struct {
@@ -101,9 +102,15 @@ type PurgeBatchResult struct {
 	Drained    bool
 }
 
-// PlayerSyncResult reports how many players FetchAndUpsertAllPlayers upserted.
+// PlayerSyncResult reports how many players FetchAndUpsertAllPlayers upserted
+// and the status snapshot taken from the same bulk response.
 type PlayerSyncResult struct {
 	PlayersUpserted int
+	Status          playerstatus.Report
+
+	// BulkFetchSkipped says why no bulk fetch was made. It is empty when one
+	// was. When set, Status describes today's existing capture, if any.
+	BulkFetchSkipped string
 }
 
 // PlayerIdentitySyncResult reports SyncPlayerIdentities' outcome. Conflicts
@@ -172,6 +179,9 @@ type ProjectionCaptureResult struct {
 	StatusObservations int
 	CompanyCounts      map[string]int
 	MissingCompanies   []string
+
+	// Status reports the observations written with a current-week capture.
+	Status playerstatus.Report
 }
 
 // KickoffWindow is one distinct verified kickoff time in a week.

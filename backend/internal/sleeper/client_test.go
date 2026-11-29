@@ -413,10 +413,33 @@ func TestGetProjections_DecodesRowsAndFiltersPositions(t *testing.T) {
 	if r.PlayerID != "9488" || r.Company != "rotowire" || r.GameID != "202611330" || r.LastModified == nil || *r.LastModified != 1795887636945 {
 		t.Errorf("unexpected row %+v", r)
 	}
-	if r.Player == nil || r.Player.InjuryStatus != "Questionable" || r.Player.NewsUpdated == nil {
+	if r.Player == nil || r.Player.InjuryStatus == nil || *r.Player.InjuryStatus != "Questionable" || r.Player.NewsUpdated == nil {
 		t.Errorf("unexpected player %+v", r.Player)
 	}
 	if rows[1].Team != "" || rows[1].GameID != "" || rows[1].LastModified != nil || string(rows[1].Stats) != `{"adp_dd_ppr":1000}` {
 		t.Errorf("metadata-only row decoded wrong: %+v", rows[1])
+	}
+}
+
+func TestNullableInt64_AcceptsOnlyInRangeIntegers(t *testing.T) {
+	for in, want := range map[string]sleeper.NullableInt64{
+		`1764000000000`:           {Value: 1764000000000, Valid: true},
+		`"1764000000000"`:         {Value: 1764000000000, Valid: true},
+		`null`:                    {},
+		`""`:                      {},
+		`"NaN"`:                   {},
+		`"Inf"`:                   {},
+		`1e300`:                   {},
+		`9223372036854775808`:     {},
+		`1764000000000.5`:         {},
+		`{"unexpected":"object"}`: {},
+	} {
+		var got sleeper.NullableInt64
+		if err := json.Unmarshal([]byte(in), &got); err != nil {
+			t.Errorf("%s: %v", in, err)
+		}
+		if got != want {
+			t.Errorf("%s decoded to %+v, want %+v", in, got, want)
+		}
 	}
 }

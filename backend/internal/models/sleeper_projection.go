@@ -129,21 +129,6 @@ type SleeperPlayerProjection struct {
 
 func (SleeperPlayerProjection) TableName() string { return "sleeper_player_projections" }
 
-// SleeperPlayerStatusObservation is a player's status as seen in a
-// current-week projection response.
-type SleeperPlayerStatusObservation struct {
-	CaptureID       int64      `gorm:"primaryKey;column:capture_id"`
-	SleeperPlayerID string     `gorm:"primaryKey;column:sleeper_player_id"`
-	ObservedAt      time.Time  `gorm:"column:observed_at"`
-	Source          string     `gorm:"column:source"`
-	NflTeam         string     `gorm:"column:nfl_team"`
-	InjuryStatus    string     `gorm:"column:injury_status"`
-	InjuryStartDate string     `gorm:"column:injury_start_date"`
-	NewsUpdatedAt   *time.Time `gorm:"column:news_updated_at"`
-}
-
-func (SleeperPlayerStatusObservation) TableName() string { return "sleeper_player_status_observations" }
-
 // ErrProjectionCompanyRequired is returned when a projection query omits the
 // provider, since rows from different companies are not interchangeable.
 var ErrProjectionCompanyRequired = errors.New("projection query requires a company")

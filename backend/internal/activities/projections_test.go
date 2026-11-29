@@ -17,6 +17,7 @@ import (
 	"backend/internal/dbmigrate"
 	"backend/internal/kickoffs"
 	"backend/internal/models"
+	"backend/internal/playerstatus"
 	"backend/internal/sleeper"
 	"backend/internal/testutil"
 	"backend/migrations"
@@ -223,8 +224,11 @@ func TestCaptureProjections_PregamePreservesRowKindsAndStatuses(t *testing.T) {
 		t.Fatalf("expected one status observation per player (9), got %d", len(obs))
 	}
 	for _, o := range obs {
-		if o.CaptureID != capture.ID || !o.ObservedAt.Equal(capturedAt) {
+		if o.CaptureID != capture.CaptureKey || !o.ObservedAt.Equal(capturedAt) {
 			t.Errorf("observation not tied to capture: %+v", o)
+		}
+		if o.InjuryStatus != nil || o.Source != playerstatus.SourceProjections {
+			t.Errorf("null status or source not preserved: %+v", o)
 		}
 	}
 
@@ -427,6 +431,29 @@ func TestCaptureProjections_RejectsMalformedResponses(t *testing.T) {
 				t.Errorf("malformed response published %d captures", n)
 			}
 		})
+	}
+}
+
+// Both streams publish together: if the status write fails, no projections are
+// stored and the activity error, which the workflows report, says why.
+func TestCaptureProjections_StatusWriteFailureRollsBackCapture(t *testing.T) {
+	db := newProjectionTestDB(t)
+	seedSplitSlate(t, db, true)
+	if err := db.Migrator().DropTable(&models.SleeperPlayerStatusObservation{}); err != nil {
+		t.Fatal(err)
+	}
+	pa := newProjectionActivities(db, projectionServer(t, slateRows(), nil), thu.Add(-time.Hour))
+	_, err := pa.CaptureProjections(context.Background(), activities.CaptureProjectionsParams{
+		CaptureKey: "run:1", Season: "2026", Week: 13, CurrentWeek: 13, Trigger: models.ProjectionTriggerPregame,
+	})
+	if err == nil || !strings.Contains(err.Error(), "write player status") {
+		t.Fatalf("error %v, want a player status write failure", err)
+	}
+	var captures, rows int64
+	db.Model(&models.SleeperProjectionCapture{}).Count(&captures)
+	db.Model(&models.SleeperPlayerProjection{}).Count(&rows)
+	if captures != 0 || rows != 0 {
+		t.Errorf("captures=%d rows=%d after failed status write, want 0/0", captures, rows)
 	}
 }
 

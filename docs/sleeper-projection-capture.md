@@ -4,7 +4,7 @@ The worker captures Sleeper's weekly player projections (`/projections/nfl/{seas
 
 ## Before deploying
 
-Apply migration 035 to the **main** database. The worker host deploys `main` automatically, but at startup the worker migrates only the archive database. Until 035 is applied, the sweep, pregame captures, manual captures and `cmd/kickoffs` all fail on missing tables.
+Apply migrations 035 and 036 to the **main** database. The worker host deploys `main` automatically, but at startup the worker migrates only the archive database. Until 035 is applied, the sweep, pregame captures, manual captures and `cmd/kickoffs` all fail on missing tables.
 
 ```bash
 cd backend
@@ -12,15 +12,19 @@ DATABASE_URL=... make migrate
 psql "$DATABASE_URL" -c "
   SELECT to_regclass('sleeper_projection_captures') AS captures,
          to_regclass('nfl_team_byes') AS byes,
+         to_regclass('sleeper_status_captures') AS status_captures,
+         to_regclass('sleeper_bulk_fetches') AS bulk_fetches,
          (SELECT count(*) FROM information_schema.columns
           WHERE table_schema = current_schema()
             AND table_name = 'sleeper_projection_capture_games'
             AND column_name IN ('team_a', 'team_b')) AS matchup_columns"
 ```
 
-Both table names must be non-null and `matchup_columns` must be 2. Check the tables and columns rather than `make migrate-status`: Goose tracks version numbers, not file contents, so 035 can show as applied on a database that recorded a different draft of it. If the check fails there, `make migrate` will not fix it. Rebuild the database if it is disposable; otherwise, fix its schema by hand.
+All four table names must be non-null and `matchup_columns` must be 2. Check the tables and columns rather than `make migrate-status`: Goose tracks version numbers, not file contents, so 035 or 036 can show as applied on a database that recorded a different draft of it. If the check fails there, `make migrate` will not fix it. Rebuild the database if it is disposable; otherwise, fix its schema by hand.
 
-Once the worker is running the new build, load the current week's schedule (below). Until then, no pregame capture runs.
+Migration 036 replaces the status table from 035 with one shared by projection and bulk captures, and keeps its rows. The old and new worker builds each need their own version of that table: after 036, the old build's current-week captures fail, and before 036, the new build's current-week captures and player sync fail. Apply 036 just before deploying the new build, outside a pregame window.
+
+Once the worker is running the new build, load the current week's schedule (below), and not before: the old build cannot write to 036's status table. Until the schedule is loaded, no pregame capture runs.
 
 ## What runs
 
@@ -80,7 +84,7 @@ IDs that fail these checks have no recorded kickoff or teams. If the slate is co
 
 A player missing from a capture has no row; a present row with no projection (only `adp_*` fields) is stored with `row_kind = 'metadata_only'`; an explicit projected 0 stays 0 rather than null.
 
-Current-week captures also write `sleeper_player_status_observations` (NFL team, `injury_status`, `injury_start_date`, `news_updated`) under the same capture ID and observation time, for #231. If a row includes a nested `player.player_id` (the live feed currently omits it), it must match the outer ID or the whole response is rejected.
+Current-week captures also write `sleeper_player_status_observations` (NFL team, `status`, `injury_status`, `injury_start_date`, `news_updated`) in the same transaction, using the writer shared with the bulk player sync. Their `capture_id` is the projection capture's `capture_key`, and both use the same observation time. If the status write fails, the projections roll back and the capture is reported as failed. A null `injury_status` means Sleeper gave no designation, not that the player is healthy. Pruning keeps status rows, because they cannot be collected again and `playerstatus.AsOf` reads them. If a row includes a nested `player.player_id` (the live feed currently omits it), it must match the outer ID or the whole response is rejected.
 
 ## Manual capture
 
