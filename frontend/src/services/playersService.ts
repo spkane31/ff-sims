@@ -77,6 +77,20 @@ export interface PlayerValuationHistory {
   valuations: PlayerValuationPoint[];
 }
 
+export interface PlayerWeekProjection {
+  week: number;
+  /** Null when the week's latest capture has no projection for the player. */
+  projectedPoints: number | null;
+  capturedAt: string;
+}
+
+export interface PlayerProjections {
+  /** Empty when no recent projections have been captured. */
+  season: string;
+  scoring: string;
+  weeks: PlayerWeekProjection[];
+}
+
 export interface PlayerSummary {
   id: string;
   espnId: string;
@@ -169,6 +183,13 @@ export const playersService = {
    */
   getPlayerValuationHistory: async (id: string | number): Promise<PlayerValuationHistory> => {
     return apiClient.get<PlayerValuationHistory>(`/players/${id}/valuation-history`);
+  },
+
+  /**
+   * Get a player's most recent projection for each remaining week
+   */
+  getPlayerProjections: async (id: string | number): Promise<PlayerProjections> => {
+    return apiClient.get<PlayerProjections>(`/players/${id}/projections`);
   },
 
   /**

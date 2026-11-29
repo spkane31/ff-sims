@@ -47,7 +47,7 @@ type ProjectionActivities struct {
 
 // NewProjectionActivitiesFromEnv reads SLEEPER_PROJECTION_COMPANIES
 // (comma-separated, default "rotowire") and PROJECTION_RETENTION_DAYS
-// (default 90, 0 disables pruning).
+// (default 0, which keeps every capture).
 func NewProjectionActivitiesFromEnv(db *gorm.DB, sc *sleeper.Client) (*ProjectionActivities, error) {
 	companies := []string{"rotowire"}
 	if v := strings.TrimSpace(os.Getenv("SLEEPER_PROJECTION_COMPANIES")); v != "" {
@@ -58,7 +58,7 @@ func NewProjectionActivitiesFromEnv(db *gorm.DB, sc *sleeper.Client) (*Projectio
 			}
 		}
 	}
-	retention := 90
+	retention := 0
 	if v := strings.TrimSpace(os.Getenv("PROJECTION_RETENTION_DAYS")); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 0 {

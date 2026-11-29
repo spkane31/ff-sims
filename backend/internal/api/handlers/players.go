@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -112,6 +113,30 @@ type PlayerValuationPoint struct {
 type PlayerValuationHistoryResponse struct {
 	Segment    string                 `json:"segment"`
 	Valuations []PlayerValuationPoint `json:"valuations"`
+}
+
+// The site's valuations use full PPR, so projections do too. Rotowire is the
+// worker's default projection company.
+const (
+	playerProjectionCompany = "rotowire"
+	playerProjectionScoring = "ppr"
+)
+
+// PlayerWeekProjection is a remaining week's most recent projection.
+// ProjectedPoints is null when that week's latest capture has none for the
+// player, such as on a bye.
+type PlayerWeekProjection struct {
+	Week            int       `json:"week"`
+	ProjectedPoints *float64  `json:"projectedPoints"`
+	CapturedAt      time.Time `json:"capturedAt"`
+}
+
+// PlayerProjectionsResponse lists remaining weeks in order. Season is empty
+// when no recent projections have been captured.
+type PlayerProjectionsResponse struct {
+	Season  string                 `json:"season"`
+	Scoring string                 `json:"scoring"`
+	Weeks   []PlayerWeekProjection `json:"weeks"`
 }
 
 type GetPlayersResponse struct {
@@ -357,6 +382,63 @@ func GetPlayerValuationHistory(c *gin.Context) {
 		response.Valuations = append(response.Valuations, PlayerValuationPoint{
 			Date:  row.ValuationDate.Format("2006-01-02"),
 			Value: row.Value,
+		})
+	}
+	c.JSON(http.StatusOK, response)
+}
+
+// GetPlayerProjections returns a player's most recent projection for each
+// remaining week of the season.
+func GetPlayerProjections(c *gin.Context) {
+	id := c.Param("id")
+	playerID, err := strconv.ParseUint(id, 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid player ID"})
+		return
+	}
+
+	fail := func(err error) {
+		slog.Error("Failed to fetch player projections", "error", err, "id", id)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch player projections"})
+	}
+
+	var player models.Player
+	if err := database.DB.Select("sleeper_id").Where("id = ?", playerID).First(&player).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "Player not found"})
+			return
+		}
+		fail(err)
+		return
+	}
+
+	response := PlayerProjectionsResponse{
+		Scoring: playerProjectionScoring,
+		Weeks:   []PlayerWeekProjection{},
+	}
+	season, firstWeek, ok, err := models.RemainingProjectionWeeks(database.DB, time.Now())
+	if err != nil {
+		fail(err)
+		return
+	}
+	if ok {
+		response.Season = season
+	}
+	if !ok || player.SleeperID == "" {
+		c.JSON(http.StatusOK, response)
+		return
+	}
+
+	rows, err := models.LatestPlayerProjections(database.DB, season, firstWeek, playerProjectionCompany, player.SleeperID)
+	if err != nil {
+		fail(err)
+		return
+	}
+	for _, row := range rows {
+		response.Weeks = append(response.Weeks, PlayerWeekProjection{
+			Week:            row.Week,
+			ProjectedPoints: row.PtsPPR,
+			CapturedAt:      row.CapturedAt.UTC(),
 		})
 	}
 	c.JSON(http.StatusOK, response)

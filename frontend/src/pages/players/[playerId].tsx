@@ -3,6 +3,7 @@ import { useRouter } from "next/router";
 import Link from "next/link";
 import ADPFilterBar from "@/components/ADPFilterBar";
 import LeagueFilterBar from "@/components/LeagueFilterBar";
+import PlayerWeeklyPoints from "@/components/PlayerWeeklyPoints";
 import { useSleeperADP, useSleeperTrades } from "@/hooks/useSleeperData";
 import { SleeperADPFilters, SleeperLeagueFilters } from "@/types/models";
 import {
@@ -42,6 +43,7 @@ import {
 type Tab = "overview" | "stats" | "gamelog";
 
 const MARKET_TRADE_LIMIT = 10;
+const EMPTY_GAME_LOG: GameLogEntry[] = [];
 
 const AXIS_TICK_STYLE = { fontSize: 11, fill: "var(--chart-axis-text)" };
 const TOOLTIP_CONTENT_STYLE = {
@@ -813,6 +815,8 @@ export default function PlayerDetailPage() {
 
         {/* Overview Tab */}
         <TabsContent value="overview" className="space-y-6">
+          <PlayerWeeklyPoints playerId={player.id} gameLog={player.gameLog ?? EMPTY_GAME_LOG} />
+
           <PlayerValuationChart playerId={player.id} />
 
           {player.sleeperId ? (
@@ -936,85 +940,68 @@ export default function PlayerDetailPage() {
             </CardContent>
           </Card>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-            <Card>
-              <CardContent className="p-6">
-                <h2 className="text-lg font-semibold mb-4" style={{ color: "var(--text-primary)" }}>
-                  Performance Trends
-                </h2>
-                {/* TODO: Add chart showing points per game over time */}
-                <div className="text-center py-8" style={{ color: "var(--text-muted)" }}>
-                  <p>Performance chart coming soon</p>
-                  <p className="text-sm mt-2">
-                    Will show weekly fantasy points trend
-                  </p>
+          <Card>
+            <CardContent className="p-6">
+              <h2 className="text-lg font-semibold mb-4" style={{ color: "var(--text-primary)" }}>
+                Quick Stats
+              </h2>
+              <div className="space-y-3">
+                <div className="flex justify-between">
+                  <span style={{ color: "var(--text-primary)" }}>Best Game:</span>
+                  <span className="font-medium" style={{ color: "var(--status-success-fg)" }}>
+                    {player.bestGame?.points > 0 ? (
+                      <>
+                        {player.bestGame.points.toFixed(1)} pts
+                        <div className="text-xs" style={{ color: "var(--text-muted)" }}>
+                          {player.bestGame.year} Week {player.bestGame.week}
+                        </div>
+                      </>
+                    ) : (
+                      "No games"
+                    )}
+                  </span>
                 </div>
-              </CardContent>
-            </Card>
-
-            <Card>
-              <CardContent className="p-6">
-                <h2 className="text-lg font-semibold mb-4" style={{ color: "var(--text-primary)" }}>
-                  Quick Stats
-                </h2>
-                <div className="space-y-3">
-                  <div className="flex justify-between">
-                    <span style={{ color: "var(--text-primary)" }}>Best Game:</span>
-                    <span className="font-medium" style={{ color: "var(--status-success-fg)" }}>
-                      {player.bestGame?.points > 0 ? (
-                        <>
-                          {player.bestGame.points.toFixed(1)} pts
-                          <div className="text-xs" style={{ color: "var(--text-muted)" }}>
-                            {player.bestGame.year} Week {player.bestGame.week}
-                          </div>
-                        </>
-                      ) : (
-                        "No games"
-                      )}
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span style={{ color: "var(--text-primary)" }}>Worst Game:</span>
-                    <span className="font-medium" style={{ color: "var(--status-danger-fg)" }}>
-                      {player.worstGame?.points >= 0 &&
-                      player.worstGame.points < 1000 ? (
-                        <>
-                          {player.worstGame.points.toFixed(1)} pts
-                          <div className="text-xs" style={{ color: "var(--text-muted)" }}>
-                            {player.worstGame.year} Week{" "}
-                            {player.worstGame.week}
-                          </div>
-                        </>
-                      ) : (
-                        "No games"
-                      )}
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span style={{ color: "var(--text-primary)" }}>Consistency:</span>
-                    <span className="font-medium" style={{ color: "var(--text-primary)" }}>
-                      {player.consistencyScore > 0 ? (
-                        <>
-                          σ = {player.consistencyScore.toFixed(1)}
-                          <div className="text-xs" style={{ color: "var(--text-muted)" }}>
-                            {player.consistencyScore < 5
-                              ? "Very consistent"
-                              : player.consistencyScore < 8
-                              ? "Consistent"
-                              : player.consistencyScore < 12
-                              ? "Variable"
-                              : "Inconsistent"}
-                          </div>
-                        </>
-                      ) : (
-                        "No data"
-                      )}
-                    </span>
-                  </div>
+                <div className="flex justify-between">
+                  <span style={{ color: "var(--text-primary)" }}>Worst Game:</span>
+                  <span className="font-medium" style={{ color: "var(--status-danger-fg)" }}>
+                    {player.worstGame?.points >= 0 &&
+                    player.worstGame.points < 1000 ? (
+                      <>
+                        {player.worstGame.points.toFixed(1)} pts
+                        <div className="text-xs" style={{ color: "var(--text-muted)" }}>
+                          {player.worstGame.year} Week{" "}
+                          {player.worstGame.week}
+                        </div>
+                      </>
+                    ) : (
+                      "No games"
+                    )}
+                  </span>
                 </div>
-              </CardContent>
-            </Card>
-          </div>
+                <div className="flex justify-between">
+                  <span style={{ color: "var(--text-primary)" }}>Consistency:</span>
+                  <span className="font-medium" style={{ color: "var(--text-primary)" }}>
+                    {player.consistencyScore > 0 ? (
+                      <>
+                        σ = {player.consistencyScore.toFixed(1)}
+                        <div className="text-xs" style={{ color: "var(--text-muted)" }}>
+                          {player.consistencyScore < 5
+                            ? "Very consistent"
+                            : player.consistencyScore < 8
+                            ? "Consistent"
+                            : player.consistencyScore < 12
+                            ? "Variable"
+                            : "Inconsistent"}
+                        </div>
+                      </>
+                    ) : (
+                      "No data"
+                    )}
+                  </span>
+                </div>
+              </div>
+            </CardContent>
+          </Card>
         </TabsContent>
 
         {/* Statistics Tab */}

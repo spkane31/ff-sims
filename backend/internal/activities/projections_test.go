@@ -968,3 +968,19 @@ func TestCaptureProjections_ReadsOneScheduleSnapshot(t *testing.T) {
 		t.Errorf("capture mixed two schedules: %+v", res)
 	}
 }
+
+func TestNewProjectionActivitiesFromEnv_RetentionIsOptIn(t *testing.T) {
+	for _, c := range []struct {
+		env  string
+		want int
+	}{{"", 0}, {"90", 90}} {
+		t.Setenv("PROJECTION_RETENTION_DAYS", c.env)
+		pa, err := activities.NewProjectionActivitiesFromEnv(nil, nil)
+		if err != nil {
+			t.Fatalf("env %q: %v", c.env, err)
+		}
+		if pa.RetentionDays != c.want {
+			t.Errorf("env %q: RetentionDays = %d, want %d", c.env, pa.RetentionDays, c.want)
+		}
+	}
+}
