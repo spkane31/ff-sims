@@ -227,6 +227,38 @@ func TestFetchAndUpsertAllPlayers_SnapshotsStatusFromSameFetch(t *testing.T) {
 	require.Nil(t, got["5000"].NflTeam, "free agent keeps no team so as-of does not return a stale one")
 }
 
+// Bulk status covers the same players as projections, including those who
+// qualify only through fantasy_positions. A null list falls back to position.
+func TestFetchAndUpsertAllPlayers_SnapshotsStatusByFantasyPositions(t *testing.T) {
+	db := newTestDB(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/state/nfl" {
+			fmt.Fprint(w, `{"season":"2026","week":13}`)
+			return
+		}
+		fmt.Fprint(w, `{
+		  "hunter": {"position":"DB","fantasy_positions":["DB","WR"],"team":"JAX","active":true},
+		  "fullback": {"position":"FB","fantasy_positions":["RB"],"team":"LAC","active":true,"injury_status":"IR"},
+		  "receiver": {"position":"WR","fantasy_positions":null,"team":"CIN","active":true},
+		  "corner": {"position":"CB","fantasy_positions":["DB"],"team":"SEA","active":true}
+		}`)
+	}))
+	defer srv.Close()
+
+	psa := &activities.PlayerSyncActivities{DB: db, Sleeper: sleeper.NewWithBaseURL(srv.URL)}
+	result, err := psa.FetchAndUpsertAllPlayers(context.Background())
+	require.NoError(t, err)
+
+	got, err := playerstatus.AsOf(context.Background(), db, result.Status.ObservedAt, playerstatus.SourcePlayersBulk,
+		[]string{"hunter", "fullback", "receiver", "corner"})
+	require.NoError(t, err)
+	require.Contains(t, got, "hunter")
+	require.Contains(t, got, "fullback")
+	require.Contains(t, got, "receiver")
+	require.NotContains(t, got, "corner")
+	require.Equal(t, "IR", *got["fullback"].InjuryStatus)
+}
+
 // A failed status write is reported in the result instead of failing the
 // activity, because a retry would refetch the once-a-day bulk feed and the
 // player upsert already succeeded.

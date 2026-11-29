@@ -246,18 +246,14 @@ type parsedProjections struct {
 	metadataOnly int
 }
 
-// parseProjections validates a projection response and converts the
-// fantasy-position rows. An empty response, a row for another week, a row
+// parseProjections validates a projection response and converts the rows of
+// fantasy-eligible players. An empty response, a row for another week, a row
 // missing its player or company, a nested player ID that disagrees with the
 // row's, or a repeated player/company pair fails the whole response.
 func parseProjections(raw []sleeper.Projection, season string, week int) (parsedProjections, error) {
 	var out parsedProjections
 	if len(raw) == 0 {
 		return out, errors.New("empty projection response")
-	}
-	keep := make(map[string]bool, len(fantasyPositions))
-	for _, p := range fantasyPositions {
-		keep[p] = true
 	}
 	type key struct{ player, company string }
 	seen := map[key]bool{}
@@ -271,7 +267,7 @@ func parseProjections(raw []sleeper.Projection, season string, week int) (parsed
 		if r.Player != nil && r.Player.PlayerID != "" && r.Player.PlayerID != r.PlayerID {
 			return out, fmt.Errorf("malformed row %d: player_id %s but nested player_id %s", i, r.PlayerID, r.Player.PlayerID)
 		}
-		if r.Player == nil || !keep[r.Player.Position] {
+		if r.Player == nil || !playerstatus.IsFantasyEligible(r.Player.Position, r.Player.FantasyPositions) {
 			continue
 		}
 		k := key{r.PlayerID, r.Company}

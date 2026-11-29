@@ -40,6 +40,22 @@ var FantasyPositions = map[string]bool{
 	"QB": true, "RB": true, "WR": true, "TE": true, "K": true, "DEF": true,
 }
 
+// IsFantasyEligible reports whether a player's primary position or any of
+// their Sleeper fantasy_positions is in FantasyPositions. Primary position
+// alone misses two-way players and fullbacks. Projection and status captures
+// share this rule so they cover the same players.
+func IsFantasyEligible(position string, fantasyPositions []string) bool {
+	if FantasyPositions[position] {
+		return true
+	}
+	for _, p := range fantasyPositions {
+		if FantasyPositions[p] {
+			return true
+		}
+	}
+	return false
+}
+
 // maxReportedIDs caps player ID lists carried in reports so a bad response
 // cannot bloat Temporal workflow results.
 const maxReportedIDs = 50
@@ -118,7 +134,7 @@ func FromBulkPlayers(players map[string]sleeper.Player, tracked map[string]bool)
 	obs := make([]Observation, 0, len(players)/4)
 	for id, p := range players {
 		active := p.Active != nil && *p.Active
-		covered := FantasyPositions[p.Position] && (active || p.Team != "" || p.InjuryStatus != nil)
+		covered := IsFantasyEligible(p.Position, p.FantasyPositions) && (active || p.Team != "" || p.InjuryStatus != nil)
 		if !covered && !tracked[id] {
 			continue
 		}
@@ -155,7 +171,7 @@ func FromProjectionRows(rows []sleeper.Projection) (obs []Observation, missing [
 			}
 			continue
 		}
-		if r.Player.Position != "" && !FantasyPositions[r.Player.Position] {
+		if r.Player.Position != "" && !IsFantasyEligible(r.Player.Position, r.Player.FantasyPositions) {
 			continue
 		}
 		o := fromAvailability(r.PlayerID, r.Player.PlayerAvailability)
