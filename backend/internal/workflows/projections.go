@@ -227,6 +227,11 @@ func logCapture(logger log.Logger, res activities.ProjectionCaptureResult) {
 		"phase", res.WeekPhase, "source_rows", res.SourceRows, "rows", res.Rows,
 		"metadata_only_rows", res.MetadataOnlyRows, "status_observations", res.StatusObservations,
 		"company_counts", res.CompanyCounts)
+	if res.Status.MissingMetadata > 0 || res.Status.ConflictingDuplicates > 0 {
+		logger.Warn("projection capture has player status gaps", "season", res.Season, "week", res.Week,
+			"missing_metadata", res.Status.MissingMetadata, "missing_player_ids", res.Status.MissingMetadataPlayerIDs,
+			"conflicting_duplicates", res.Status.ConflictingDuplicates)
+	}
 	if len(res.MissingCompanies) > 0 {
 		logger.Warn("projection capture missing configured companies", "season", res.Season, "week", res.Week, "missing", res.MissingCompanies)
 	}

@@ -32,14 +32,18 @@ func Register(ctx context.Context, c client.Client, archiveEnabled bool) error {
 		return fmt.Errorf("pause retired draft schedule: %w", err)
 	}
 
-	if err := upsert(ctx, c, client.ScheduleOptions{
+	// Daily, not weekly: the same bulk response feeds the player status
+	// snapshot, and injury designations change during the week. Once a day
+	// stays within Sleeper's guidance for /v1/players/nfl. upsertSpec rewrites
+	// the spec of an already-deployed schedule, which upsert would leave on
+	// its old weekly cadence.
+	if err := upsertSpec(ctx, c, client.ScheduleOptions{
 		ID: "sleeper-player-sync-schedule",
 		Spec: client.ScheduleSpec{
 			Calendars: []client.ScheduleCalendarSpec{
 				{
-					DayOfWeek: []client.ScheduleRange{{Start: 2}}, // Tuesday
-					Hour:      []client.ScheduleRange{{Start: 8}}, // 03:00 EST (UTC-5)
-					Minute:    []client.ScheduleRange{{Start: 0}},
+					Hour:   []client.ScheduleRange{{Start: 8}}, // 03:00 EST (UTC-5)
+					Minute: []client.ScheduleRange{{Start: 0}},
 				},
 			},
 		},
@@ -141,19 +145,49 @@ func Register(ctx context.Context, c client.Client, archiveEnabled bool) error {
 	})
 }
 
+// upsertSpec creates the schedule, or replaces the spec of an existing one so
+// cadence changes reach already-deployed schedules. Other settings on an
+// existing schedule (paused state, notes, action) are left unchanged.
+func upsertSpec(ctx context.Context, c client.Client, opts client.ScheduleOptions) error {
+	_, err := c.ScheduleClient().Create(ctx, opts)
+	if err == nil {
+		return nil
+	}
+	if !scheduleExists(err) {
+		return fmt.Errorf("register schedule %q: %w", opts.ID, err)
+	}
+	spec := opts.Spec
+	err = c.ScheduleClient().GetHandle(ctx, opts.ID).Update(ctx, client.ScheduleUpdateOptions{
+		DoUpdate: func(in client.ScheduleUpdateInput) (*client.ScheduleUpdate, error) {
+			s := in.Description.Schedule
+			s.Spec = &spec
+			return &client.ScheduleUpdate{Schedule: &s}, nil
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("update schedule %q spec: %w", opts.ID, err)
+	}
+	log.Printf("schedule %q already exists, updated spec", opts.ID)
+	return nil
+}
+
 // upsert creates a schedule, leaving an existing one unchanged. Any other
 // registration failure is returned so the worker does not start silently
 // without its schedules.
 func upsert(ctx context.Context, c client.Client, opts client.ScheduleOptions) error {
 	_, err := c.ScheduleClient().Create(ctx, opts)
-	var exists *serviceerror.AlreadyExists
 	switch {
 	case err == nil:
 		return nil
-	case errors.Is(err, temporal.ErrScheduleAlreadyRunning), errors.As(err, &exists):
+	case scheduleExists(err):
 		log.Printf("schedule %q already exists, skipping", opts.ID)
 		return nil
 	default:
 		return fmt.Errorf("register schedule %q: %w", opts.ID, err)
 	}
+}
+
+func scheduleExists(err error) bool {
+	var exists *serviceerror.AlreadyExists
+	return errors.Is(err, temporal.ErrScheduleAlreadyRunning) || errors.As(err, &exists)
 }

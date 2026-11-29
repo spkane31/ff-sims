@@ -16,6 +16,7 @@ import (
 	"gorm.io/gorm/clause"
 
 	"backend/internal/models"
+	"backend/internal/playerstatus"
 	"backend/internal/sleeper"
 )
 
@@ -189,17 +190,22 @@ func (a *ProjectionActivities) CaptureProjections(ctx context.Context, params Ca
 			}
 		}
 		if params.Week == params.CurrentWeek {
-			obs := parsed.statuses
-			for i := range obs {
-				obs[i].CaptureID = capture.ID
-				obs[i].ObservedAt = capturedAt
+			// The shared writer joins this transaction (as a savepoint), so a
+			// status failure rolls back the projections and is reported as a
+			// failed capture. CaptureKey is the ID both streams share.
+			obs, missing := playerstatus.FromProjectionRows(raw)
+			status, err := playerstatus.Write(ctx, tx, playerstatus.Capture{
+				ID:         capture.CaptureKey,
+				Source:     playerstatus.SourceProjections,
+				Season:     params.Season,
+				Week:       params.Week,
+				ObservedAt: capturedAt,
+			}, obs, missing, 0)
+			if err != nil {
+				return fmt.Errorf("write player status: %w", err)
 			}
-			if len(obs) > 0 {
-				if err := tx.CreateInBatches(obs, 500).Error; err != nil {
-					return fmt.Errorf("insert status observations: %w", err)
-				}
-			}
-			res.StatusObservations = len(obs)
+			res.Status = status
+			res.StatusObservations = status.Observations
 		}
 		return nil
 	})
@@ -237,7 +243,6 @@ func resultFromCapture(res ProjectionCaptureResult, c models.SleeperProjectionCa
 
 type parsedProjections struct {
 	rows         []models.SleeperPlayerProjection
-	statuses     []models.SleeperPlayerStatusObservation
 	metadataOnly int
 }
 
@@ -256,7 +261,6 @@ func parseProjections(raw []sleeper.Projection, season string, week int) (parsed
 	}
 	type key struct{ player, company string }
 	seen := map[key]bool{}
-	statusSeen := map[string]bool{}
 	for i, r := range raw {
 		if r.PlayerID == "" || r.Company == "" {
 			return out, fmt.Errorf("malformed row %d: missing player_id or company", i)
@@ -301,22 +305,6 @@ func parseProjections(raw []sleeper.Projection, season string, week int) (parsed
 			row.Stats = r.Stats
 		}
 		out.rows = append(out.rows, row)
-
-		if !statusSeen[r.PlayerID] {
-			statusSeen[r.PlayerID] = true
-			obs := models.SleeperPlayerStatusObservation{
-				SleeperPlayerID: r.PlayerID,
-				Source:          projectionSource,
-				NflTeam:         string(r.Player.Team),
-				InjuryStatus:    string(r.Player.InjuryStatus),
-				InjuryStartDate: string(r.Player.InjuryStartDate),
-			}
-			if r.Player.NewsUpdated != nil {
-				t := time.UnixMilli(*r.Player.NewsUpdated).UTC()
-				obs.NewsUpdatedAt = &t
-			}
-			out.statuses = append(out.statuses, obs)
-		}
 	}
 	return out, nil
 }
@@ -674,7 +662,9 @@ func (a *ProjectionActivities) ReportProjectionHealth(ctx context.Context, param
 }
 
 // PruneProjectionCaptures deletes captures older than RetentionDays that are
-// not replay-eligible. Replay-eligible captures are kept indefinitely.
+// not replay-eligible. Replay-eligible captures are kept indefinitely, and so
+// are status observations from every capture: they cannot be collected again,
+// and deleting them would change what AsOf returns for past times.
 func (a *ProjectionActivities) PruneProjectionCaptures(ctx context.Context) (int64, error) {
 	if a.RetentionDays <= 0 {
 		return 0, nil
@@ -692,7 +682,7 @@ func (a *ProjectionActivities) PruneProjectionCaptures(ctx context.Context) (int
 	err := a.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// Delete children explicitly rather than relying on ON DELETE
 		// CASCADE, which SQLite test databases do not enforce by default.
-		for _, m := range []any{&models.SleeperPlayerProjection{}, &models.SleeperProjectionCaptureGame{}, &models.SleeperPlayerStatusObservation{}} {
+		for _, m := range []any{&models.SleeperPlayerProjection{}, &models.SleeperProjectionCaptureGame{}} {
 			if err := tx.Where("capture_id IN ?", ids).Delete(m).Error; err != nil {
 				return err
 			}
