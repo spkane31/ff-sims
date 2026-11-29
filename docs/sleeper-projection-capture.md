@@ -4,7 +4,7 @@ The worker captures Sleeper's weekly player projections (`/projections/nfl/{seas
 
 ## Before deploying
 
-Apply migrations 035 and 036 to the **main** database before merging to `main`. The worker host deploys `main` automatically, and at startup the worker migrates only the archive database. Without them, the sweep, pregame captures, manual captures and `cmd/kickoffs` all fail on missing tables.
+Apply migration 035 to the **main** database. The worker host deploys `main` automatically, but at startup the worker migrates only the archive database. Until 035 is applied, the sweep, pregame captures, manual captures and `cmd/kickoffs` all fail on missing tables.
 
 ```bash
 cd backend
@@ -18,9 +18,7 @@ psql "$DATABASE_URL" -c "
             AND column_name IN ('team_a', 'team_b')) AS matchup_columns"
 ```
 
-Both table names must be non-null and `matchup_columns` must be 2. Check the tables and columns rather than `make migrate-status`: Goose tracks version numbers, not file contents, so 035 can show as applied on a database that recorded a different file. This PR pushed 035 in two versions, and 036 upgrades a database that recorded either one. It does not help if another branch's 035 was recorded.
-
-PR #232 also adds a migration 035, and both PRs create `sleeper_player_status_observations`. Goose panics on duplicate version numbers, so `make migrate` fails with both files present. Before the second PR merges, give its migrations higher numbers than any already merged and settle on one definition of that table.
+Both table names must be non-null and `matchup_columns` must be 2. Check the tables and columns rather than `make migrate-status`: Goose tracks version numbers, not file contents, so 035 can show as applied on a database that recorded a different draft of it. If the check fails there, `make migrate` will not fix it. Rebuild the database if it is disposable; otherwise, fix its schema by hand.
 
 Once the worker is running the new build, load the current week's schedule (below). Until then, no pregame capture runs.
 
