@@ -2,6 +2,7 @@ package activities
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -371,14 +372,22 @@ type slate struct {
 
 func (s slate) complete() bool { return len(s.games) > 0 && len(s.unaccounted) == 0 }
 
+// loadSlate reads games and byes from one snapshot, so a schedule replaced
+// between the two reads cannot produce a slate that was never stored.
 func (a *ProjectionActivities) loadSlate(ctx context.Context, season string, week int) (slate, error) {
 	var kickoffs []models.NFLKickoff
-	if err := a.DB.WithContext(ctx).Where("season = ? AND week = ?", season, week).Find(&kickoffs).Error; err != nil {
-		return slate{}, fmt.Errorf("load kickoffs: %w", err)
-	}
 	var byes []models.NFLTeamBye
-	if err := a.DB.WithContext(ctx).Where("season = ? AND week = ?", season, week).Find(&byes).Error; err != nil {
-		return slate{}, fmt.Errorf("load byes: %w", err)
+	err := a.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("season = ? AND week = ?", season, week).Find(&kickoffs).Error; err != nil {
+			return fmt.Errorf("load kickoffs: %w", err)
+		}
+		if err := tx.Where("season = ? AND week = ?", season, week).Find(&byes).Error; err != nil {
+			return fmt.Errorf("load byes: %w", err)
+		}
+		return nil
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return slate{}, fmt.Errorf("load slate %s week %d: %w", season, week, err)
 	}
 	return buildSlate(kickoffs, byes), nil
 }
@@ -554,11 +563,13 @@ func (a *ProjectionActivities) kickoffWindows(ctx context.Context, where string,
 	return windows, err
 }
 
-// uncoveredGames lists the window's scheduled games that no capture taken in
-// [since, kickoff) made replay-eligible at exactly that kickoff. When
-// companies is non-empty, each company must also have published at least one
-// projection for the game in such a capture.
-func (a *ProjectionActivities) uncoveredGames(ctx context.Context, w KickoffWindow, since time.Time, companies []string) ([]string, error) {
+// uncoveredGames lists the window's scheduled games, by configured company,
+// that lack coverage. A company covers a game when a capture taken in
+// [since, kickoff) made the game replay-eligible at exactly that kickoff and
+// holds at least one of the company's projections for it. Pregame retries and
+// health reporting share this rule so a window cannot stop being retried and
+// then be reported missed.
+func (a *ProjectionActivities) uncoveredGames(ctx context.Context, w KickoffWindow, since time.Time) ([]string, error) {
 	var kickoffs []models.NFLKickoff
 	if err := a.DB.WithContext(ctx).
 		Where("season = ? AND week = ? AND verified = ? AND kickoff_at = ?", w.Season, w.Week, true, w.KickoffAt.UTC()).
@@ -571,21 +582,16 @@ func (a *ProjectionActivities) uncoveredGames(ctx context.Context, w KickoffWind
 		TeamB   string
 		Company string
 	}
-	q := a.DB.WithContext(ctx).Table("sleeper_projection_capture_games AS g").
+	var rows []coveredGame
+	if err := a.DB.WithContext(ctx).Table("sleeper_projection_capture_games AS g").
+		Select("DISTINCT g.team_a, g.team_b, p.company").
 		Joins("JOIN sleeper_projection_captures AS c ON c.id = g.capture_id").
+		Joins("JOIN sleeper_player_projections AS p ON p.capture_id = g.capture_id AND p.game_id = g.game_id").
 		Where("c.season = ? AND c.target_week = ? AND c.captured_at >= ? AND c.captured_at < ?",
 			w.Season, w.Week, since.UTC(), w.KickoffAt.UTC()).
-		Where("g.replay_eligible = ? AND g.kickoff_at = ?", true, w.KickoffAt.UTC())
-	if len(companies) > 0 {
-		q = q.Select("DISTINCT g.team_a, g.team_b, p.company").
-			Joins("JOIN sleeper_player_projections AS p ON p.capture_id = g.capture_id AND p.game_id = g.game_id").
-			Where("p.row_kind = ? AND p.company IN ?", models.ProjectionRowKindProjection, companies)
-	} else {
-		companies = []string{""}
-		q = q.Select("DISTINCT g.team_a, g.team_b")
-	}
-	var rows []coveredGame
-	if err := q.Scan(&rows).Error; err != nil {
+		Where("g.replay_eligible = ? AND g.kickoff_at = ?", true, w.KickoffAt.UTC()).
+		Where("p.row_kind = ? AND p.company IN ?", models.ProjectionRowKindProjection, a.Companies).
+		Scan(&rows).Error; err != nil {
 		return nil, fmt.Errorf("load window coverage: %w", err)
 	}
 	covered := make(map[coveredGame]bool, len(rows))
@@ -596,9 +602,9 @@ func (a *ProjectionActivities) uncoveredGames(ctx context.Context, w KickoffWind
 	missing := map[string]bool{}
 	for _, k := range kickoffs {
 		m := newMatchup(k.Team, k.Opponent)
-		for _, company := range companies {
+		for _, company := range a.Companies {
 			if !covered[coveredGame{m.a, m.b, company}] {
-				missing[strings.TrimSpace(m.String()+" "+company)] = true
+				missing[m.String()+" "+company] = true
 			}
 		}
 	}
@@ -611,8 +617,8 @@ func (a *ProjectionActivities) uncoveredGames(ctx context.Context, w KickoffWind
 }
 
 // ListDueKickoffWindows returns verified windows that are within
-// PregameCaptureLead of kickoff, have not kicked off, and still have a game no
-// capture since the lead time has covered. Reading the schedule and captures
+// PregameCaptureLead of kickoff, have not kicked off, and still have a game
+// some configured company has not covered since the lead time. Reading the schedule and captures
 // on every call means moved kickoffs and failed or stranded attempts need no
 // bookkeeping: the window is simply due, or not, on the next call.
 func (a *ProjectionActivities) ListDueKickoffWindows(ctx context.Context) ([]KickoffWindow, error) {
@@ -623,7 +629,7 @@ func (a *ProjectionActivities) ListDueKickoffWindows(ctx context.Context) ([]Kic
 	}
 	due := []KickoffWindow{}
 	for _, w := range windows {
-		missing, err := a.uncoveredGames(ctx, w, w.KickoffAt.Add(-PregameCaptureLead), nil)
+		missing, err := a.uncoveredGames(ctx, w, w.KickoffAt.Add(-PregameCaptureLead))
 		if err != nil {
 			return nil, err
 		}
@@ -646,7 +652,7 @@ func (a *ProjectionActivities) ReportProjectionHealth(ctx context.Context, param
 		return h, fmt.Errorf("list past kickoff windows: %w", err)
 	}
 	for _, w := range windows {
-		missing, err := a.uncoveredGames(ctx, w, w.KickoffAt.Add(-PregameCaptureMaxAge), a.Companies)
+		missing, err := a.uncoveredGames(ctx, w, w.KickoffAt.Add(-PregameCaptureMaxAge))
 		if err != nil {
 			return h, err
 		}

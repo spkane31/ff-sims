@@ -5,15 +5,21 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"gorm.io/gorm"
 
 	"backend/internal/activities"
+	"backend/internal/dbmigrate"
+	"backend/internal/kickoffs"
 	"backend/internal/models"
 	"backend/internal/sleeper"
+	"backend/internal/testutil"
+	"backend/migrations"
 )
 
 func newProjectionTestDB(t *testing.T) *gorm.DB {
@@ -469,9 +475,17 @@ func TestListDueKickoffWindows_FollowsScheduleAndCoverage(t *testing.T) {
 	ctx := context.Background()
 	srv := projectionServer(t, slateRows(), nil)
 	partial := projectionServer(t, slateRows()[2:], nil) // no Thursday game
+	metadataRows := slateRows()
+	for _, r := range metadataRows[:2] {
+		r["stats"] = map[string]any{"adp_dd_ppr": 1000.0}
+	}
+	metadataOnly := projectionServer(t, metadataRows, nil)
+	companies := []string{"rotowire"}
 	dueAt := func(now time.Time) []activities.KickoffWindow {
 		t.Helper()
-		due, err := newProjectionActivities(db, srv, now).ListDueKickoffWindows(ctx)
+		pa := newProjectionActivities(db, srv, now)
+		pa.Companies = companies
+		due, err := pa.ListDueKickoffWindows(ctx)
 		if err != nil {
 			t.Fatalf("ListDueKickoffWindows: %v", err)
 		}
@@ -500,10 +514,19 @@ func TestListDueKickoffWindows_FollowsScheduleAndCoverage(t *testing.T) {
 	}
 	wantDue("after a partial capture", thu.Add(-55*time.Minute), 1)
 
+	// So does one whose rows for the game hold no projection.
+	if _, err := newProjectionActivities(db, metadataOnly, thu.Add(-58*time.Minute)).CaptureProjections(ctx, captureParams("metadata", 13, 13)); err != nil {
+		t.Fatal(err)
+	}
+	wantDue("after a metadata-only capture", thu.Add(-55*time.Minute), 1)
+
 	if _, err := newProjectionActivities(db, srv, thu.Add(-55*time.Minute)).CaptureProjections(ctx, captureParams("full", 13, 13)); err != nil {
 		t.Fatal(err)
 	}
 	wantDue("after a covering capture", thu.Add(-50*time.Minute), 0)
+	companies = []string{"rotowire", "numberfire"}
+	wantDue("while a configured company is missing", thu.Add(-50*time.Minute), 1)
+	companies = []string{"rotowire"}
 
 	// The kickoff moves: the old coverage no longer counts.
 	moved := thu.Add(30 * time.Minute)
@@ -714,5 +737,159 @@ func TestCaptureProjections_NestedPlayerIDMustAgree(t *testing.T) {
 				t.Fatalf("nested player_id %q: err=%v, want error %v", nested, err, wantErr)
 			}
 		})
+	}
+}
+
+func TestReplayProjections_RechecksCurrentSchedule(t *testing.T) {
+	gbDet := []string{"GB", "DET"}
+	update := func(col string, val any) func(*gorm.DB) error {
+		return func(db *gorm.DB) error {
+			return db.Model(&models.NFLKickoff{}).Where("team IN ?", gbDet).Update(col, val).Error
+		}
+	}
+	// Forecasts of 20.5 and 99 were captured two hours and one hour before
+	// the kickoff stored at the time. want 0 means no forecast.
+	for name, tc := range map[string]struct {
+		change func(*gorm.DB) error
+		want   float64
+	}{
+		"unchanged":                       {change: func(*gorm.DB) error { return nil }, want: 99},
+		"kickoff moved between captures":  {change: update("kickoff_at", thu.Add(-75*time.Minute)), want: 20.5},
+		"kickoff moved to a capture time": {change: update("kickoff_at", thu.Add(-time.Hour)), want: 20.5},
+		"kickoff moved before both":       {change: update("kickoff_at", thu.Add(-3*time.Hour)), want: 0},
+		"kickoff moved later":             {change: update("kickoff_at", thu.Add(time.Hour)), want: 99},
+		"kickoff no longer confirmed":     {change: update("verified", false), want: 0},
+		"game removed from the week":      {change: func(db *gorm.DB) error { return db.Where("team IN ?", gbDet).Delete(&models.NFLKickoff{}).Error }, want: 0},
+		"one team's kickoff moved earlier": {change: func(db *gorm.DB) error {
+			return db.Model(&models.NFLKickoff{}).Where("team = ?", "DET").Update("kickoff_at", thu.Add(-3*time.Hour)).Error
+		}, want: 0},
+		"opponent changed": {change: func(db *gorm.DB) error {
+			return db.Model(&models.NFLKickoff{}).Where("team = ?", "DET").Update("opponent", "DAL").Error
+		}, want: 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := newProjectionTestDB(t)
+			seedSplitSlate(t, db, true)
+			for _, c := range []struct {
+				key string
+				pts float64
+				at  time.Time
+			}{{"first", 20.5, thu.Add(-2 * time.Hour)}, {"second", 99, thu.Add(-time.Hour)}} {
+				rows := slateRows()
+				rows[0]["stats"] = map[string]any{"pts_ppr": c.pts}
+				pa := newProjectionActivities(db, projectionServer(t, rows, nil), c.at)
+				if _, err := pa.CaptureProjections(context.Background(), captureParams(c.key, 13, 13)); err != nil {
+					t.Fatalf("capture %s: %v", c.key, err)
+				}
+			}
+			if err := tc.change(db); err != nil {
+				t.Fatalf("change schedule: %v", err)
+			}
+
+			got := replayIDs(t, db, "rotowire", mon)
+			if got["gb1"] != tc.want {
+				t.Errorf("gb1 = %v, want %v", got["gb1"], tc.want)
+			}
+			if got["sea1"] != 28.43 {
+				t.Errorf("sea1 = %v, want 28.43: another game's change must not affect it", got["sea1"])
+			}
+			// The original judgement stays for audit.
+			var games []models.SleeperProjectionCaptureGame
+			db.Where("game_id = ?", "g-thu").Find(&games)
+			if len(games) != 2 {
+				t.Fatalf("got %d Thursday game records, want 2", len(games))
+			}
+			for _, g := range games {
+				if g.ReplayEligible == nil || !*g.ReplayEligible || g.KickoffAt == nil || !g.KickoffAt.Equal(thu) {
+					t.Errorf("stored cutoff changed: %+v", g)
+				}
+			}
+		})
+	}
+}
+
+func TestReplayProjections_MetadataOnlyClearsButAbsenceFallsBack(t *testing.T) {
+	metadata := map[string]any{"adp_dd_ppr": 1000.0}
+	onePlayer := slateRows()
+	onePlayer[0]["stats"] = metadata
+	wholeGame := slateRows()
+	wholeGame[0]["stats"], wholeGame[1]["stats"] = metadata, metadata
+
+	for name, tc := range map[string]struct {
+		newer     []projRow
+		gb1, det1 float64 // 0 means no forecast
+	}{
+		"one player metadata-only":     {newer: onePlayer, gb1: 0, det1: 11},
+		"every row metadata-only":      {newer: wholeGame, gb1: 0, det1: 0},
+		"company absent from the game": {newer: slateRows()[2:], gb1: 20.5, det1: 11},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := newProjectionTestDB(t)
+			seedSplitSlate(t, db, true)
+			for i, rows := range [][]projRow{slateRows(), tc.newer} {
+				pa := newProjectionActivities(db, projectionServer(t, rows, nil), thu.Add(time.Duration(i-2)*time.Hour))
+				if _, err := pa.CaptureProjections(context.Background(), captureParams(string(rune('a'+i)), 13, 13)); err != nil {
+					t.Fatalf("capture %d: %v", i, err)
+				}
+			}
+			got := replayIDs(t, db, "rotowire", thu)
+			if got["gb1"] != tc.gb1 || got["det1"] != tc.det1 {
+				t.Errorf("gb1=%v det1=%v, want %v and %v", got["gb1"], got["det1"], tc.gb1, tc.det1)
+			}
+		})
+	}
+}
+
+// A schedule replacement that commits between the capture's kickoff and bye
+// reads must not combine one schedule's kickoffs with the other's byes.
+func TestCaptureProjections_ReadsOneScheduleSnapshot(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL not set; snapshot isolation needs Postgres")
+	}
+	scopedDSN := testutil.NewPGSchema(t, dsn, "projection_snapshot_test")
+	if err := dbmigrate.Run(scopedDSN, migrations.FS, "up", nil); err != nil {
+		t.Fatalf("migrate up: %v", err)
+	}
+	db, writer := testutil.OpenGORM(t, scopedDSN), testutil.OpenGORM(t, scopedDSN)
+	seedSplitSlate(t, writer, true)
+
+	capturedAt := thu.Add(-30 * time.Minute)
+	var next kickoffs.Schedule
+	writer.Find(&next.Kickoffs)
+	writer.Find(&next.Byes)
+	// The new schedule is complete, but every game has already started.
+	for i := range next.Kickoffs {
+		next.Kickoffs[i].KickoffAt = capturedAt.Add(-time.Hour)
+	}
+	// The old one has games still to come, but is missing a bye.
+	if err := writer.Where("team = ?", "ARI").Delete(&models.NFLTeamBye{}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	var once sync.Once
+	var replaceErr error
+	replaced := false
+	if err := db.Callback().Query().After("gorm:query").Register("test:replace_schedule", func(tx *gorm.DB) {
+		if tx.Statement.Table == "nfl_kickoffs" {
+			once.Do(func() {
+				replaceErr = kickoffs.Replace(writer, next)
+				replaced = true
+			})
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	pa := newProjectionActivities(db, projectionServer(t, slateRows(), nil), capturedAt)
+	res, err := pa.CaptureProjections(context.Background(), captureParams("k", 13, 13))
+	if err != nil {
+		t.Fatalf("CaptureProjections: %v", err)
+	}
+	if !replaced || replaceErr != nil {
+		t.Fatalf("schedule replacement: ran=%v err=%v", replaced, replaceErr)
+	}
+	if res.WeekPhase != models.WeekPhaseUnverified || res.ReplayEligible == nil || *res.ReplayEligible {
+		t.Errorf("capture mixed two schedules: %+v", res)
 	}
 }

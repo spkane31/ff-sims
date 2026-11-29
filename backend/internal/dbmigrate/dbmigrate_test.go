@@ -93,3 +93,49 @@ func TestRun_CloudMigrations_ApplyCleanlyAndCreateScavengerIndexes(t *testing.T)
 		}
 	}
 }
+
+// Migration 035 was pushed in two versions. Goose tracks versions, not
+// contents, so "up" must produce the same schema whichever was recorded.
+func TestRun_CloudMigrations_UpgradeEitherProjectionSchema(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	for name, recorded := range map[string]string{
+		"first version": `
+			DROP TABLE IF EXISTS nfl_team_byes;
+			ALTER TABLE sleeper_projection_capture_games DROP COLUMN IF EXISTS team_a, DROP COLUMN IF EXISTS team_b;`,
+		"second version": `
+			CREATE TABLE IF NOT EXISTS nfl_team_byes (
+				season TEXT NOT NULL, week INT NOT NULL, team TEXT NOT NULL, source TEXT NOT NULL,
+				updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (season, week, team));
+			ALTER TABLE sleeper_projection_capture_games
+				ADD COLUMN IF NOT EXISTS team_a TEXT NOT NULL DEFAULT '',
+				ADD COLUMN IF NOT EXISTS team_b TEXT NOT NULL DEFAULT '';`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			scopedDSN := testutil.NewPGSchema(t, dsn, "projection_upgrade_test")
+			if err := dbmigrate.Run(scopedDSN, migrations.FS, "up-to", []string{"35"}); err != nil {
+				t.Fatalf("migrate up-to 35: %v", err)
+			}
+			db := testutil.OpenGORM(t, scopedDSN)
+			if err := db.Exec(recorded).Error; err != nil {
+				t.Fatalf("set recorded schema: %v", err)
+			}
+			if err := dbmigrate.Run(scopedDSN, migrations.FS, "up", nil); err != nil {
+				t.Fatalf("migrate up: %v", err)
+			}
+			var columns int64
+			if err := db.Raw(`SELECT count(*) FROM information_schema.columns
+				WHERE table_schema = current_schema() AND (
+					(table_name = 'nfl_team_byes' AND column_name = 'team') OR
+					(table_name = 'sleeper_projection_capture_games' AND column_name IN ('team_a', 'team_b')))`).
+				Scan(&columns).Error; err != nil {
+				t.Fatalf("check schema: %v", err)
+			}
+			if columns != 3 {
+				t.Errorf("found %d of the 3 expected columns", columns)
+			}
+		})
+	}
+}

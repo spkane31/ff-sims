@@ -96,6 +96,8 @@ func (SleeperProjectionCapture) TableName() string { return "sleeper_projection_
 // SleeperProjectionCaptureGame records the kickoff cutoff a capture's game was
 // judged against. TeamA and TeamB (alphabetical) are set only when the game ID
 // matches exactly one verified matchup; only such games can be replay-eligible.
+// ReplayEligible is the judgement at capture time and is never rewritten, so
+// consumers must use ReplayProjections, which also checks the current schedule.
 type SleeperProjectionCaptureGame struct {
 	CaptureID       int64      `gorm:"primaryKey;column:capture_id"`
 	GameID          string     `gorm:"primaryKey;column:game_id"`
@@ -146,20 +148,29 @@ func (SleeperPlayerStatusObservation) TableName() string { return "sleeper_playe
 // provider, since rows from different companies are not interchangeable.
 var ErrProjectionCompanyRequired = errors.New("projection query requires a company")
 
-// replayProjectionsSQL picks, for each matchup, the latest capture whose game
-// was still replay-eligible and for which the company published a projection.
+// replayProjectionsSQL picks, for each matchup, the latest capture with any of
+// the company's rows for a game that was replay-eligible at capture time and
+// still precedes the kickoff in the current schedule. That kickoff must be
+// verified and agreed by both teams. Checking it here, in one statement,
+// covers corrections loaded after, or while, a capture was published.
 const replayProjectionsSQL = `
 WITH ranked AS (
 	SELECT g.capture_id, g.game_id,
 		ROW_NUMBER() OVER (PARTITION BY g.team_a, g.team_b ORDER BY c.captured_at DESC, c.id DESC) AS rn
 	FROM sleeper_projection_capture_games g
 	JOIN sleeper_projection_captures c ON c.id = g.capture_id
+	JOIN nfl_kickoffs ka ON ka.season = c.season AND ka.week = c.target_week
+		AND ka.team = g.team_a AND ka.opponent = g.team_b
+	JOIN nfl_kickoffs kb ON kb.season = c.season AND kb.week = c.target_week
+		AND kb.team = g.team_b AND kb.opponent = g.team_a
 	WHERE c.season = @season AND c.target_week = @week AND c.captured_at < @asOf
 		AND g.replay_eligible = @yes
+		AND ka.verified = @yes AND kb.verified = @yes
+		AND ka.kickoff_at = kb.kickoff_at AND c.captured_at < ka.kickoff_at
 		AND EXISTS (
 			SELECT 1 FROM sleeper_player_projections x
 			WHERE x.capture_id = g.capture_id AND x.game_id = g.game_id
-				AND x.company = @company AND x.row_kind = @projection
+				AND x.company = @company
 		)
 )
 SELECT p.*
@@ -169,10 +180,11 @@ WHERE r.rn = 1 AND p.company = @company
 ORDER BY p.sleeper_player_id`
 
 // ReplayProjections returns company's rows for season/week as they stood
-// before asOf. Each game uses its own latest capture that preceded its
-// verified kickoff and holds a projection from company, so a newer capture
-// taken after an early game, or missing the company, does not hide the
-// forecasts an older one holds.
+// before asOf. Each game uses its own latest capture that has rows from
+// company and preceded both the kickoff stored with it and the current one, so
+// a newer capture taken after an early game, or missing the company, does not
+// hide the forecasts an older one holds. Metadata-only rows count: they record
+// that the company had no projection, so they clear an older one.
 func ReplayProjections(db *gorm.DB, season string, week int, company string, asOf time.Time) ([]SleeperPlayerProjection, error) {
 	if company == "" {
 		return nil, ErrProjectionCompanyRequired
@@ -180,7 +192,7 @@ func ReplayProjections(db *gorm.DB, season string, week int, company string, asO
 	var rows []SleeperPlayerProjection
 	err := db.Raw(replayProjectionsSQL, map[string]any{
 		"season": season, "week": week, "asOf": asOf.UTC(), "yes": true,
-		"company": company, "projection": ProjectionRowKindProjection,
+		"company": company,
 	}).Scan(&rows).Error
 	if err != nil {
 		return nil, fmt.Errorf("replay projections: %w", err)
