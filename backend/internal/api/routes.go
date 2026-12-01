@@ -41,6 +41,7 @@ func SetupRouter(r *gin.Engine) {
 	players.GET("", handlers.GetPlayers)
 	players.GET("/stats", handlers.GetPlayerStats)
 	players.GET("/:id/valuation-history", handlers.GetPlayerValuationHistory)
+	players.GET("/:id/projections", handlers.GetPlayerProjections)
 	players.GET("/:id", handlers.GetPlayerByID)
 
 	sleeper := v1.Group("/sleeper")

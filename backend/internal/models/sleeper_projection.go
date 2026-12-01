@@ -184,3 +184,85 @@ func ReplayProjections(db *gorm.DB, season string, week int, company string, asO
 	}
 	return rows, nil
 }
+
+const (
+	// sweepSpan bounds one daily sweep, including retries. It is shorter than
+	// the day between sweeps, so it never reaches the previous one.
+	sweepSpan = 12 * time.Hour
+	// sweepMaxAge is how long a sweep still says which weeks remain. Sweeps
+	// stop after the regular season, so this also retires Week 18.
+	sweepMaxAge = 7 * 24 * time.Hour
+)
+
+// RemainingProjectionWeeks returns the season and first week with games left,
+// based on the latest daily sweep: each sweep captures every remaining week
+// and skips weeks that have finished. ok is false when no sweep ran within
+// sweepMaxAge of now.
+func RemainingProjectionWeeks(db *gorm.DB, now time.Time) (season string, firstWeek int, ok bool, err error) {
+	var latest SleeperProjectionCapture
+	res := db.Where("trigger = ? AND captured_at >= ?", ProjectionTriggerDailySweep, now.UTC().Add(-sweepMaxAge)).
+		Order("captured_at DESC").Limit(1).Find(&latest)
+	if res.Error != nil {
+		return "", 0, false, fmt.Errorf("find latest projection sweep: %w", res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return "", 0, false, nil
+	}
+	if err := db.Model(&SleeperProjectionCapture{}).
+		Select("MIN(target_week)").
+		Where("trigger = ? AND season = ? AND captured_at >= ?",
+			ProjectionTriggerDailySweep, latest.Season, latest.CapturedAt.UTC().Add(-sweepSpan)).
+		Scan(&firstWeek).Error; err != nil {
+		return "", 0, false, fmt.Errorf("find first week in latest projection sweep: %w", err)
+	}
+	return latest.Season, firstWeek, true, nil
+}
+
+// LatestPlayerProjection is a player's projection in a week's latest capture.
+// PtsPPR is nil when that capture has no PPR projection for the player.
+type LatestPlayerProjection struct {
+	Week       int       `gorm:"column:week"`
+	CapturedAt time.Time `gorm:"column:captured_at"`
+	PtsPPR     *float64  `gorm:"column:pts_ppr"`
+}
+
+// latestPlayerProjectionsSQL picks each week's latest capture before looking
+// for the player, so a projection the company dropped doesn't fall back to an
+// older one. The LIMIT 1 subquery runs once per week and uses the index on
+// (season, target_week, captured_at).
+const latestPlayerProjectionsSQL = `
+SELECT c.target_week AS week, c.captured_at, p.pts_ppr
+FROM (
+	SELECT DISTINCT target_week FROM sleeper_projection_captures
+	WHERE season = @season AND target_week >= @firstWeek
+) w
+JOIN sleeper_projection_captures c ON c.id = (
+	SELECT l.id FROM sleeper_projection_captures l
+	WHERE l.season = @season AND l.target_week = w.target_week
+		AND EXISTS (
+			SELECT 1 FROM sleeper_player_projections x
+			WHERE x.capture_id = l.id AND x.company = @company
+		)
+	ORDER BY l.captured_at DESC, l.id DESC
+	LIMIT 1
+)
+LEFT JOIN sleeper_player_projections p ON p.capture_id = c.id
+	AND p.sleeper_player_id = @player AND p.company = @company AND p.row_kind = @projection
+ORDER BY c.target_week`
+
+// LatestPlayerProjections returns one row for each week from firstWeek on that
+// has a capture with rows from company, using that week's latest such capture.
+func LatestPlayerProjections(db *gorm.DB, season string, firstWeek int, company, sleeperPlayerID string) ([]LatestPlayerProjection, error) {
+	if company == "" {
+		return nil, ErrProjectionCompanyRequired
+	}
+	var rows []LatestPlayerProjection
+	err := db.Raw(latestPlayerProjectionsSQL, map[string]any{
+		"season": season, "firstWeek": firstWeek, "company": company,
+		"player": sleeperPlayerID, "projection": ProjectionRowKindProjection,
+	}).Scan(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("latest player projections: %w", err)
+	}
+	return rows, nil
+}
