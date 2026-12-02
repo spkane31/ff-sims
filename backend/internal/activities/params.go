@@ -125,6 +125,9 @@ type PlayerIdentitySyncResult struct {
 	Scanned         int
 	Linked          int
 	Created         int
+	Promoted        int
+	Merged          int
+	Deferred        int
 	Conflicts       int
 	ConflictDetails []string
 }

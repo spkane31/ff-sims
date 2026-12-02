@@ -2,15 +2,22 @@ package activities_test
 
 import (
 	"errors"
+	"fmt"
+	"net/url"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"go.temporal.io/sdk/testsuite"
 	"gorm.io/gorm"
 
 	"backend/internal/activities"
+	"backend/internal/dbmigrate"
 	"backend/internal/models"
+	"backend/internal/testutil"
+	"backend/migrations"
 )
 
 // runSyncPlayerIdentities runs SyncPlayerIdentities through Temporal's
@@ -69,7 +76,7 @@ func seedPlayer(t *testing.T, db *gorm.DB, espnID int64, sleeperID, name, positi
 // harness documents that its heartbeat listener is internally throttled and
 // won't reflect every call).
 func TestSyncPlayerIdentities_HeartbeatsAcrossMultipleIntervalsWithinOneBatch(t *testing.T) {
-	db := newTestDB(t)
+	db := newIdentityTestDB(t)
 	const rowCount = 60 // > 2x playerIdentityHeartbeatInterval (25), still one batch (< 500)
 	for i := 0; i < rowCount; i++ {
 		id := "hb" + string(rune('a'+i%26)) + string(rune('0'+i/26))
@@ -102,7 +109,7 @@ func TestSyncPlayerIdentities_HeartbeatsAcrossMultipleIntervalsWithinOneBatch(t 
 // before the refactor wouldn't have caught since they each only exercised
 // one path per batch.
 func TestSyncPlayerIdentities_MixedBatchAllPathsCommitTogether(t *testing.T) {
-	db := newTestDB(t)
+	db := newIdentityTestDB(t)
 	seedPlayer(t, db, 555, "", "ESPN Linked WR", "RB", "DAL")
 	seedPlayer(t, db, -16012, "", "Chiefs", "DEF", "")
 	seedSleeperPlayer(t, db, "create-me", "9999", "New Guy", "WR", "SF")
@@ -132,7 +139,7 @@ func TestSyncPlayerIdentities_MixedBatchAllPathsCommitTogether(t *testing.T) {
 }
 
 func TestSyncPlayerIdentities_CreatesRowForUnmatchedEspnID(t *testing.T) {
-	db := newTestDB(t)
+	db := newIdentityTestDB(t)
 	seedSleeperPlayer(t, db, "sp1", "9999", "New Guy", "WR", "SF")
 
 	a := &activities.PlayerSyncActivities{DB: db}
@@ -154,7 +161,7 @@ func TestSyncPlayerIdentities_CreatesRowForUnmatchedEspnID(t *testing.T) {
 }
 
 func TestSyncPlayerIdentities_LinksExistingESPNRowWithoutClobberingItsFields(t *testing.T) {
-	db := newTestDB(t)
+	db := newIdentityTestDB(t)
 	seedPlayer(t, db, 555, "", "ESPN Name", "RB", "DAL")
 	seedSleeperPlayer(t, db, "sp2", "555", "Sleeper Name (stale)", "RB", "DAL")
 
@@ -181,7 +188,7 @@ func TestSyncPlayerIdentities_LinksExistingESPNRowWithoutClobberingItsFields(t *
 }
 
 func TestSyncPlayerIdentities_IdempotentRerun(t *testing.T) {
-	db := newTestDB(t)
+	db := newIdentityTestDB(t)
 	seedPlayer(t, db, 1, "", "Existing", "QB", "KC")
 	seedSleeperPlayer(t, db, "sp3", "1", "Existing", "QB", "KC")
 	seedSleeperPlayer(t, db, "sp4", "", "No ESPN Mapping", "TE", "MIA")
@@ -207,7 +214,7 @@ func TestSyncPlayerIdentities_IdempotentRerun(t *testing.T) {
 }
 
 func TestSyncPlayerIdentities_EmptyOrZeroEspnIDTreatedAsUnset(t *testing.T) {
-	db := newTestDB(t)
+	db := newIdentityTestDB(t)
 	seedSleeperPlayer(t, db, "sp5", "", "No Mapping", "K", "NYJ")
 	seedSleeperPlayer(t, db, "sp6", "0", "Zero Mapping", "K", "BUF")
 	seedSleeperPlayer(t, db, "sp7", "not-a-number", "Garbage Mapping", "K", "MIA")
@@ -238,7 +245,7 @@ func TestSyncPlayerIdentities_EmptyOrZeroEspnIDTreatedAsUnset(t *testing.T) {
 // PlayerSyncReport.IdentityConflictDetails specifically so they're easy to
 // find without digging through activity failure history).
 func TestSyncPlayerIdentities_ConflictWhenEspnMatchAlreadyClaimedByAnotherSleeperID(t *testing.T) {
-	db := newTestDB(t)
+	db := newIdentityTestDB(t)
 	seedPlayer(t, db, 42, "already-linked", "Existing", "WR", "GB")
 	seedSleeperPlayer(t, db, "different-sleeper-id", "42", "Existing", "WR", "GB")
 
@@ -266,7 +273,7 @@ func TestSyncPlayerIdentities_ConflictWhenEspnMatchAlreadyClaimedByAnotherSleepe
 // for the 49ers) — a production run confirmed real data has these — so they
 // match by espn_id exactly like every other position, no special-casing.
 func TestSyncPlayerIdentities_DEF_LinksExistingRowByNegativeEspnID(t *testing.T) {
-	db := newTestDB(t)
+	db := newIdentityTestDB(t)
 	seedPlayer(t, db, -16025, "", "49ers D/ST", "D/ST", "")
 	seedSleeperPlayer(t, db, "SF", "-16025", "49ers", "DEF", "SF")
 
@@ -289,7 +296,7 @@ func TestSyncPlayerIdentities_DEF_LinksExistingRowByNegativeEspnID(t *testing.T)
 }
 
 func TestSyncPlayerIdentities_DEF_CreatesRowForUnmatchedNegativeEspnID(t *testing.T) {
-	db := newTestDB(t)
+	db := newIdentityTestDB(t)
 	// No existing players row for this DEF at all.
 	seedSleeperPlayer(t, db, "KC", "-16012", "Chiefs", "DEF", "KC")
 
@@ -318,7 +325,7 @@ func TestSyncPlayerIdentities_DEF_CreatesRowForUnmatchedNegativeEspnID(t *testin
 // real player from ever linking. These rows must be skipped entirely: never
 // matched against, never used to create a players row.
 func TestSyncPlayerIdentities_ExcludesDuplicatePlayerMarker(t *testing.T) {
-	db := newTestDB(t)
+	db := newIdentityTestDB(t)
 	// "junk" sorts before "real" alphabetically/ascending, matching the
 	// production case where the placeholder processed first.
 	seedSleeperPlayer(t, db, "junk", "777", "Duplicate Player", "CB", "")
@@ -370,5 +377,153 @@ func TestIsUniqueViolation(t *testing.T) {
 	other := &pgconn.PgError{Code: "23503"}
 	if activities.IsUniqueViolation(other) {
 		t.Error("a different SQLSTATE must not be classified as a unique violation")
+	}
+}
+
+func newIdentityTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	dsn = testutil.NewPGSchema(t, dsn, "identity_test")
+	if err := dbmigrate.Run(dsn, migrations.FS, "up", nil); err != nil {
+		t.Fatal(err)
+	}
+	return testutil.OpenGORM(t, dsn)
+}
+
+func TestSyncPlayerIdentities_PromotesLateESPNIDInPlace(t *testing.T) {
+	db := newIdentityTestDB(t)
+	a := &activities.PlayerSyncActivities{DB: db}
+	seedSleeperPlayer(t, db, "late", "", "Late Rookie", "WR", "SF")
+	if _, err := runSyncPlayerIdentities(t, a); err != nil {
+		t.Fatal(err)
+	}
+
+	var before, after models.Player
+	if err := db.Where("sleeper_id = ?", "late").Take(&before).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&models.SleeperPlayer{}).
+		Where("sleeper_player_id = ?", "late").Update("espn_id", "654").Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runSyncPlayerIdentities(t, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Where("sleeper_id = ?", "late").Take(&after).Error; err != nil {
+		t.Fatal(err)
+	}
+	if after.ID != before.ID || after.ESPNID != 654 {
+		t.Fatalf("expected to add ESPN ID 654 in place, before=%+v after=%+v", before, after)
+	}
+}
+
+func TestSyncPlayerIdentities_RepairsOnlyUnreferencedDuplicates(t *testing.T) {
+	// The cleanup's reference audit deliberately searches the whole database.
+	// Use a separate database so other integration fixtures cannot trip it.
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	target, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := testutil.OpenGORM(t, dsn)
+	name := fmt.Sprintf("identity_repair_%d", time.Now().UnixNano())
+	if err := admin.Exec("CREATE DATABASE " + name).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := admin.Exec("DROP DATABASE " + name).Error; err != nil {
+			t.Errorf("drop repair test database: %v", err)
+		}
+	})
+	target.Path = "/" + name
+	if err := dbmigrate.Run(target.String(), migrations.FS, "up", nil); err != nil {
+		t.Fatal(err)
+	}
+	db := testutil.OpenGORM(t, target.String())
+	a := &activities.PlayerSyncActivities{DB: db}
+	keep := seedPlayer(t, db, 101, "", "First Rookie", "QB", "")
+	seedPlayer(t, db, 0, "first", "First Rookie", "QB", "SF")
+	seedSleeperPlayer(t, db, "first", "101", "First Rookie", "QB", "SF")
+	seedPlayer(t, db, 102, "", "Second Rookie", "TE", "")
+	referenced := seedPlayer(t, db, 0, "second", "Second Rookie", "TE", "SF")
+	seedSleeperPlayer(t, db, "second", "102", "Second Rookie", "TE", "SF")
+	if err := db.Exec("INSERT INTO draft_selections (player_id) VALUES (?)", referenced.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := runSyncPlayerIdentities(t, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var first, second models.Player
+	if err := db.Where("sleeper_id = ?", "first").Take(&first).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Where("sleeper_id = ?", "second").Take(&second).Error; err != nil {
+		t.Fatal(err)
+	}
+	if first.ID != keep.ID || first.ESPNID != 101 {
+		t.Errorf("safe duplicate was not merged into ESPN row: %+v", first)
+	}
+	if second.ID != referenced.ID || res.Conflicts != 1 || !strings.Contains(strings.Join(res.ConflictDetails, " "), "referenced") {
+		t.Errorf("referenced duplicate was not held for review: row=%+v result=%+v", second, res)
+	}
+}
+
+func TestSyncPlayerIdentities_UsesReviewedDefenseWithoutFeedID(t *testing.T) {
+	db := newIdentityTestDB(t)
+	keep := seedPlayer(t, db, -16025, "", "49ers D/ST", "D/ST", "SF")
+	seedSleeperPlayer(t, db, "SF", "", "49ers", "DEF", "SF")
+	if _, err := runSyncPlayerIdentities(t, &activities.PlayerSyncActivities{DB: db}); err != nil {
+		t.Fatal(err)
+	}
+	var defense models.Player
+	if err := db.Where("sleeper_id = ?", "SF").Take(&defense).Error; err != nil {
+		t.Fatal(err)
+	}
+	if defense.ID != keep.ID || defense.ESPNID != -16025 {
+		t.Errorf("expected reviewed defense pair on the existing ESPN row: %+v", defense)
+	}
+}
+
+func TestSyncPlayerIdentities_ReportsCompetingClaimsWithoutPickingWinner(t *testing.T) {
+	db := newIdentityTestDB(t)
+	keep := seedPlayer(t, db, 234, "", "Two Claims", "WR", "SF")
+	seedSleeperPlayer(t, db, "claim-a", "234", "Two Claims", "WR", "SF")
+	seedSleeperPlayer(t, db, "claim-b", "234", "Two Claims", "WR", "SF")
+	result, err := runSyncPlayerIdentities(t, &activities.PlayerSyncActivities{DB: db})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var player models.Player
+	if err := db.First(&player, keep.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if player.SleeperID != "" || result.Conflicts != 2 {
+		t.Errorf("expected both claimants held, got row=%+v result=%+v", player, result)
+	}
+}
+
+func TestSyncPlayerIdentities_ReportsMissingIDCandidateWithoutLinking(t *testing.T) {
+	db := newIdentityTestDB(t)
+	seedPlayer(t, db, 345, "", "Candidate Rookie", "QB", "")
+	seedSleeperPlayer(t, db, "candidate", "", "Candidate Rookie", "QB", "SF")
+	result, err := runSyncPlayerIdentities(t, &activities.PlayerSyncActivities{DB: db})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p models.Player
+	if err := db.Where("sleeper_id = ?", "candidate").Take(&p).Error; err != nil {
+		t.Fatal(err)
+	}
+	if p.ESPNID != 0 || result.Conflicts != 1 ||
+		!containsAll(strings.Join(result.ConflictDetails, " "), "candidate", "345", "review") {
+		t.Errorf("expected unlinked candidate with review details, got row=%+v result=%+v", p, result)
 	}
 }

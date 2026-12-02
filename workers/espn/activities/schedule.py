@@ -6,6 +6,7 @@ from psycopg.types.json import Jsonb
 from espn_api.football import League
 from temporalio import activity
 
+from activities.player_identity import resolve_player
 from activities.teams import ESPNLeagueSyncParams
 from db import get_connection, resolve_league_id
 
@@ -26,18 +27,6 @@ def extract_playoff_settings(settings) -> tuple[int, list[int]]:
     ):
         raise ValueError("Invalid ESPN playoff settings")
     return team_count, round_weeks
-
-
-def _upsert_player(cur, espn_id: int, name: str, position: str) -> int:
-    # Atomic upsert (not SELECT-then-INSERT) to avoid a concurrent-insert deadlock; no-op DO UPDATE keeps first-writer-wins semantics.
-    cur.execute(
-        "INSERT INTO players (espn_id, name, position, status, created_at, updated_at) "
-        "VALUES (%s, %s, %s, 'active', NOW(), NOW()) "
-        "ON CONFLICT (espn_id) WHERE espn_id <> 0 DO UPDATE SET espn_id = players.espn_id "
-        "RETURNING id",
-        (espn_id, name, position),
-    )
-    return cur.fetchone()[0]
 
 
 @activity.defn
@@ -195,7 +184,7 @@ def fetch_and_upsert_schedule(params: ESPNLeagueSyncParams) -> None:
                         for player, team_db_id in [
                             (p, home_db_id) for p in bs.home_lineup
                         ] + [(p, away_db_id) for p in bs.away_lineup]:
-                            player_db_id = _upsert_player(
+                            player_db_id = resolve_player(
                                 cur,
                                 player.playerId,
                                 player.name,
