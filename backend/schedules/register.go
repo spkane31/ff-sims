@@ -122,6 +122,35 @@ func Register(ctx context.Context, c client.Client, archiveEnabled bool) error {
 		return err
 	}
 
+	// Hourly Thursday through Monday (UTC), when flexes and game-week
+	// changes matter, and every six hours otherwise. The refresh only writes
+	// when the stored schedule or a feed's answer changes.
+	if err := upsert(ctx, c, client.ScheduleOptions{
+		ID: "nfl-schedule-refresh-schedule",
+		Spec: client.ScheduleSpec{
+			Calendars: []client.ScheduleCalendarSpec{
+				{
+					DayOfWeek: []client.ScheduleRange{{Start: 0, End: 1}, {Start: 4, End: 6}},
+					Hour:      []client.ScheduleRange{{Start: 0, End: 23}},
+					Minute:    []client.ScheduleRange{{Start: 2}},
+				},
+				{
+					DayOfWeek: []client.ScheduleRange{{Start: 2, End: 3}},
+					Hour:      []client.ScheduleRange{{Start: 0, End: 23, Step: 6}},
+					Minute:    []client.ScheduleRange{{Start: 2}},
+				},
+			},
+		},
+		Action: &client.ScheduleWorkflowAction{
+			Workflow:                 workflows.NFLScheduleRefresh,
+			TaskQueue:                workflows.TaskQueueProjections,
+			WorkflowExecutionTimeout: 20 * time.Minute,
+		},
+		Overlap: enums.SCHEDULE_OVERLAP_POLICY_SKIP,
+	}); err != nil {
+		return err
+	}
+
 	if !archiveEnabled {
 		return nil
 	}

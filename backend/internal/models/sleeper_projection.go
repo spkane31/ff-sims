@@ -46,8 +46,8 @@ var NFLTeams = []string{
 	"NYJ", "PHI", "PIT", "SEA", "SF", "TB", "TEN", "WAS",
 }
 
-// NFLKickoff is one team's kickoff for a week, supplied by an operator from
-// the official NFL schedule until validated schedule revisions exist.
+// NFLKickoff is one team's kickoff for a week. The schedule refresh writes it
+// from ESPN and nflverse; Verified means both feeds agree on a set time.
 type NFLKickoff struct {
 	Season    string    `gorm:"primaryKey;column:season"`
 	Week      int       `gorm:"primaryKey;column:week"`
@@ -71,6 +71,34 @@ type NFLTeamBye struct {
 }
 
 func (NFLTeamBye) TableName() string { return "nfl_team_byes" }
+
+// NFLScheduleRevision is one version of a team's stored game or bye for a
+// week. A new row is written only when the stored row changes, so the latest
+// revision at or before a time is what nfl_kickoffs / nfl_team_byes held then.
+type NFLScheduleRevision struct {
+	ID                uint       `gorm:"primaryKey;column:id"`
+	Season            string     `gorm:"column:season"`
+	Week              int        `gorm:"column:week"`
+	Team              string     `gorm:"column:team"`
+	IsBye             bool       `gorm:"column:is_bye"`
+	Opponent          string     `gorm:"column:opponent"`
+	KickoffAt         *time.Time `gorm:"column:kickoff_at"`
+	Verified          bool       `gorm:"column:verified"`
+	Source            string     `gorm:"column:source"`
+	ESPNKickoffAt     *time.Time `gorm:"column:espn_kickoff_at"`
+	ESPNTimeValid     *bool      `gorm:"column:espn_time_valid"`
+	NFLverseKickoffAt *time.Time `gorm:"column:nflverse_kickoff_at"`
+	NFLverseSHA       string     `gorm:"column:nflverse_sha"`
+	ESPNGameID        string     `gorm:"column:espn_game_id"`
+	NFLverseGameID    string     `gorm:"column:nflverse_game_id"`
+	SleeperGameID     string     `gorm:"column:sleeper_game_id"`
+	// FeedsReadAt is when the oldest feed behind this row was read;
+	// ObservedAt is when the row took effect.
+	FeedsReadAt *time.Time `gorm:"column:feeds_read_at"`
+	ObservedAt  time.Time  `gorm:"column:observed_at"`
+}
+
+func (NFLScheduleRevision) TableName() string { return "nfl_schedule_revisions" }
 
 // SleeperProjectionCapture is one published projection pull for a week.
 type SleeperProjectionCapture struct {
