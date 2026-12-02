@@ -107,3 +107,45 @@ def test_mark_draft_fetched_sets_timestamp(db_conn):
             "SELECT last_draft_fetched_at FROM espn_league_credentials WHERE espn_league_id = '7003'"
         )
         assert cur.fetchone()[0] is not None
+
+
+def test_fetch_and_upsert_draft_reuses_sleeper_only_player(db_conn):
+    league_id = _seed_league(db_conn, "7004")
+    _seed_team(db_conn, league_id, 1)
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO sleeper_players (sleeper_player_id, espn_id, full_name, position) "
+            "VALUES ('draft-identity-test', '90123451', 'Draft Rookie', 'QB') "
+            "ON CONFLICT (sleeper_player_id) DO NOTHING"
+        )
+        cur.execute(
+            "INSERT INTO players (sleeper_id, name, position) "
+            "VALUES ('draft-identity-test', 'Draft Rookie', 'QB') "
+            "ON CONFLICT (sleeper_id) WHERE sleeper_id <> '' DO UPDATE SET espn_id = 0 RETURNING id"
+        )
+        sleeper_row = cur.fetchone()[0]
+        db_conn.commit()
+
+    mock_league = MagicMock(
+        draft=[MagicMock(playerId=90123451, playerName="Draft Rookie",
+                         round_num=1, round_pick=1, team=MagicMock(team_id=1))],
+        year=2025,
+    )
+    mock_league.player_info.return_value = MagicMock(position="QB")
+    params = ESPNLeagueSyncParams(espn_league_id="7004", year=2025, espn_s2="s2", swid="swid")
+    try:
+        with patch("activities.draft.League", return_value=mock_league):
+            fetch_and_upsert_draft(params)
+        with db_conn.cursor() as cur:
+            cur.execute(
+                "SELECT p.id, p.espn_id FROM draft_selections d JOIN players p ON p.id = d.player_id "
+                "WHERE d.league_id = %s",
+                (league_id,),
+            )
+            assert cur.fetchall() == [(sleeper_row, 90123451)]
+    finally:
+        with db_conn.cursor() as cur:
+            cur.execute("DELETE FROM draft_selections WHERE league_id = %s", (league_id,))
+            cur.execute("DELETE FROM players WHERE espn_id = 90123451 OR sleeper_id = 'draft-identity-test'")
+            cur.execute("DELETE FROM sleeper_players WHERE sleeper_player_id = 'draft-identity-test'")
+        db_conn.commit()

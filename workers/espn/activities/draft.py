@@ -3,6 +3,7 @@ import logging
 from espn_api.football import League
 from temporalio import activity
 
+from activities.player_identity import resolve_player
 from activities.teams import ESPNLeagueSyncParams
 from db import get_connection, resolve_league_id
 
@@ -38,15 +39,7 @@ def fetch_and_upsert_draft(params: ESPNLeagueSyncParams) -> None:
                     )
                     position = "Unknown"
 
-                # Atomic upsert — see activities/schedule.py's _upsert_player comment.
-                cur.execute(
-                    "INSERT INTO players (espn_id, name, position, status, created_at, updated_at) "
-                    "VALUES (%s, %s, %s, 'active', NOW(), NOW()) "
-                    "ON CONFLICT (espn_id) WHERE espn_id <> 0 DO UPDATE SET espn_id = players.espn_id "
-                    "RETURNING id",
-                    (pick.playerId, pick.playerName, position),
-                )
-                player_db_id = cur.fetchone()[0]
+                player_db_id = resolve_player(cur, pick.playerId, pick.playerName, position)
 
                 team_db_id = team_map.get(pick.team.team_id)
                 if team_db_id is None:

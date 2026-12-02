@@ -32,6 +32,9 @@ type PlayerSyncReport struct {
 	IdentitiesScanned       int
 	IdentitiesLinked        int
 	IdentitiesCreated       int
+	IdentitiesPromoted      int
+	IdentitiesMerged        int
+	IdentitiesDeferred      int
 	IdentitiesConflicts     int
 	IdentityConflictDetails []string
 

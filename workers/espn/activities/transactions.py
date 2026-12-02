@@ -1,9 +1,11 @@
 import logging
 from datetime import datetime
 
+import psycopg
 from espn_api.football import League
 from temporalio import activity
 
+from activities.player_identity import resolve_player
 from activities.teams import ESPNLeagueSyncParams
 from db import get_connection, resolve_league_id
 
@@ -48,15 +50,9 @@ def fetch_and_upsert_transactions(params: ESPNLeagueSyncParams) -> None:
                             if team_db_id is None:
                                 continue
 
-                            # Atomic upsert — see activities/schedule.py's _upsert_player comment.
-                            cur.execute(
-                                "INSERT INTO players (espn_id, name, position, status, created_at, updated_at) "
-                                "VALUES (%s, %s, %s, 'active', NOW(), NOW()) "
-                                "ON CONFLICT (espn_id) WHERE espn_id <> 0 DO UPDATE SET espn_id = players.espn_id "
-                                "RETURNING id",
-                                (player.playerId, player.name, player.position),
+                            player_db_id = resolve_player(
+                                cur, player.playerId, player.name, player.position
                             )
-                            player_db_id = cur.fetchone()[0]
 
                             cur.execute(
                                 "SELECT id FROM transactions "
@@ -84,6 +80,8 @@ def fetch_and_upsert_transactions(params: ESPNLeagueSyncParams) -> None:
                     offset += 25
                     # Commit per page, not once per league — see schedule.py's per-week commit comment.
                     conn.commit()
+                except psycopg.Error:
+                    raise
                 except Exception as exc:
                     logger.error(
                         "Transaction fetch error at offset %d: %s", offset, exc
