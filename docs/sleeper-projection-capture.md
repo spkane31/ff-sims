@@ -4,7 +4,7 @@ The worker captures Sleeper's weekly player projections (`/projections/nfl/{seas
 
 ## Before deploying
 
-Apply migrations 035 and 036 to the **main** database. The worker host deploys `main` automatically, but at startup the worker migrates only the archive database. Until 035 is applied, the sweep, pregame captures, manual captures and `cmd/kickoffs` all fail on missing tables.
+Apply migrations 035 and 036 to the **main** database. The worker host deploys `main` automatically, but at startup the worker migrates only the archive database. Until 035 is applied, the sweep, pregame captures, manual captures and the schedule refresh all fail on missing tables. Migration 037 adds the schedule history; until it is applied the refresh still loads kickoffs and logs that history is off.
 
 ```bash
 cd backend
@@ -24,7 +24,7 @@ All four table names must be non-null and `matchup_columns` must be 2. Check the
 
 Migration 036 replaces the status table from 035 with one shared by projection and bulk captures, and keeps its rows. The old and new worker builds each need their own version of that table: after 036, the old build's current-week captures fail, and before 036, the new build's current-week captures and player sync fail. Apply 036 just before deploying the new build, outside a pregame window.
 
-Once the worker is running the new build, load the current week's schedule (below), and not before: the old build cannot write to 036's status table. Until the schedule is loaded, no pregame capture runs.
+Until the schedule refresh has loaded a week (below), no pregame capture runs for it.
 
 ## What runs
 
@@ -32,6 +32,7 @@ Once the worker is running the new build, load the current week's schedule (belo
 | --- | --- | --- |
 | `sleeper-projections-daily-sweep-schedule` | `ProjectionDailySweep` | 10:00 UTC daily |
 | `sleeper-projections-pregame-schedule` | `ProjectionPregameCapture` | every 5 minutes |
+| `nfl-schedule-refresh-schedule` | `NFLScheduleRefresh` | hourly Thursday–Monday, every 6 hours Tuesday–Wednesday (UTC) |
 
 `ProjectionDailySweep` captures the current week and every later week through Week 18. It skips a week once its slate is complete and the final kickoff has passed, even if Sleeper still reports that week as current. It also logs the age of the last capture, prunes old captures if `PROJECTION_RETENTION_DAYS` is set above 0, and reports missed windows in the current and previous week. A window is missed unless, for every game and every configured company, a replay-eligible capture taken within two hours before kickoff holds at least one projection. A failed week does not stop the sweep, but the workflow fails at the end and its error details carry the full report.
 
@@ -39,25 +40,30 @@ Once the worker is running the new build, load the current week's schedule (belo
 
 No run waits for a kickoff. The worker host pins each execution to its build and stops the old build on deploy, so a workflow sleeping toward kickoff would be stranded (see [worker versioning](worker-versioning.md)). Each run reads what is due from the database, so a moved kickoff or a run lost to a deploy is picked up by the next run. Overlapping runs are allowed so a stranded one cannot block the next.
 
-## Loading confirmed kickoffs
+## Loading kickoffs
 
-Until validated schedule revisions (#230) land, an operator loads kickoffs and byes checked against the [official NFL schedule](https://www.nfl.com/schedules/). Write one game per line, with the kickoff in RFC 3339 including the offset, and one `bye` line per team with no game:
+`NFLScheduleRefresh` loads `nfl_kickoffs` and `nfl_team_byes` from the current week through Week 18; nobody loads them by hand. Each run reads three public feeds:
 
-```csv
-season,week,away,home,kickoff,status
-2026,13,GB,DET,2026-12-03T20:15:00-05:00,confirmed
-2026,13,DAL,SEA,2026-12-06T16:25:00-05:00,confirmed
-2026,13,BAL,,,bye
-```
+- ESPN's scoreboard (`site.api.espn.com/.../nfl/scoreboard?seasontype=2&week=N&dates=YYYY`): games, UTC kickoffs, `timeValid` (false while the NFL has not set a time, e.g. all of Week 18 until after Week 17) and the teams on bye. A response for a different season or week is rejected.
+- nflverse's `data/games.csv`, fetched at the commit the GitHub API names as its latest. Times are US Eastern.
+- Sleeper's `/schedule/nfl/regular/YYYY`: matchups and dates only.
+
+Team codes are mapped to Sleeper's (ESPN `WSH`, nflverse `LA`); an unknown code fails the week. A week is left as stored, and reported, unless ESPN covers each of the 32 teams exactly once and all three feeds list the same matchups (home and away may differ at neutral sites). Otherwise:
+
+- A game is confirmed (`verified`) when ESPN marks its time valid, it is not postponed or canceled, and nflverse has the same matchup at the same kickoff. An unset time stores nflverse's candidate, unverified. A disagreement stores ESPN's time, unverified.
+- ESPN's bye list becomes the week's byes, so a complete week has every team confirmed or on bye.
+- A team whose stored confirmed game has kicked off keeps its row, an unverified result never replaces a confirmed game for the same matchup, and a complete week is never replaced by an incomplete one.
+- The tables are rewritten only when a row changes. Captures already taken are never rewritten; replay checks the current schedule.
+
+The workflow fails, after loading every week it can, when a week failed its checks or the feeds disagree on a set kickoff or show a postponed game. Unset times alone are not a failure. Run it by hand with:
 
 ```bash
-cd backend
-DATABASE_URL=... go run ./cmd/kickoffs -file week13.csv
+temporal workflow start --task-queue sleeper-projections --type NFLScheduleRefresh
 ```
 
-The example shows the format only. A week's slate is complete when each of the 32 teams has either a confirmed game or a bye. Until then, none of its captures are replay-eligible and the week is never treated as finished; the loader warns and lists the missing teams. Byes are required because neither the feed nor a list of games shows whether a game is missing.
+### Schedule history
 
-Each season/week in the file replaces everything stored for it, so fix a moved game by editing the full week's file and loading it again. Team codes must be Sleeper's (`WAS`, `LAR`, `JAX`); the loader rejects others. Use `provisional` for times not yet confirmed. They never complete a slate or trigger a pregame capture.
+Each change to a team's stored row, or to what ESPN or nflverse said about its game, adds a row to `nfl_schedule_revisions` with the observation time, both feeds' kickoffs and the nflverse commit. Migration 037 seeds it from the weeks already loaded. `nflschedule.AsOf(db, season, week, t)` returns the week as it was stored at `t`, so a later flex does not change what was known before it.
 
 ## Replay eligibility
 

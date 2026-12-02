@@ -19,6 +19,7 @@ import (
 	"backend/internal/database"
 	"backend/internal/dbmigrate"
 	"backend/internal/helpers"
+	"backend/internal/nflschedule"
 	"backend/internal/sleeper"
 	"backend/internal/workflows"
 	archivemigrations "backend/migrations/archive"
@@ -123,7 +124,9 @@ func main() {
 	pjw.RegisterWorkflow(workflows.ProjectionDailySweep)
 	pjw.RegisterWorkflow(workflows.ProjectionPregameCapture)
 	pjw.RegisterWorkflow(workflows.ProjectionManualCapture)
+	pjw.RegisterWorkflow(workflows.NFLScheduleRefresh)
 	pjw.RegisterActivity(pja)
+	pjw.RegisterActivity(&activities.ScheduleActivities{DB: database.DB, Fetcher: nflschedule.NewFetcher()})
 
 	workers := []worker.Worker{psw, wsw, pjw}
 	if cfg.ArchiveDB.Enabled() {
