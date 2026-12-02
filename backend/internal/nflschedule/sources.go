@@ -30,8 +30,11 @@ type Game struct {
 	// Kickoff is in UTC. For ESPN it is meaningful only when TimeValid.
 	Kickoff   time.Time
 	TimeValid bool
-	// Postponed is set for ESPN games marked postponed or canceled.
+	// Postponed is set for ESPN games marked postponed, suspended or canceled.
 	Postponed bool
+	// Started is set for ESPN games in progress or final: evidence the game
+	// was played at its stored kickoff.
+	Started bool
 }
 
 // pair is an unordered matchup key, so neutral-site games match whichever
@@ -137,7 +140,8 @@ type espnScoreboard struct {
 		Date   string `json:"date"`
 		Status struct {
 			Type struct {
-				Name string `json:"name"`
+				Name  string `json:"name"`
+				State string `json:"state"`
 			} `json:"type"`
 		} `json:"status"`
 		Competitions []struct {
@@ -202,6 +206,7 @@ func ParseESPNWeek(r io.Reader, season string, week int) (ESPNWeek, error) {
 		case "STATUS_POSTPONED", "STATUS_CANCELED", "STATUS_SUSPENDED":
 			g.Postponed = true
 		}
+		g.Started = !g.Postponed && (e.Status.Type.State == "in" || e.Status.Type.State == "post")
 		out.Games = append(out.Games, g)
 	}
 	return out, nil
@@ -219,18 +224,19 @@ func parseESPNTime(s string) (time.Time, error) {
 }
 
 // SleeperWeeks fetches Sleeper's regular-season schedule, keyed by week. It
-// has matchups and dates but no kickoff times.
-func (f *Fetcher) SleeperWeeks(ctx context.Context, season string) (map[int][]Game, error) {
+// has matchups and dates but no kickoff times. A bad row fails only its week.
+func (f *Fetcher) SleeperWeeks(ctx context.Context, season string) (map[int][]Game, map[int]error, error) {
 	body, err := f.get(ctx, fmt.Sprintf("%s/schedule/nfl/regular/%s", f.SleeperBase, season))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer body.Close()
 	return ParseSleeperSchedule(body)
 }
 
-// ParseSleeperSchedule decodes Sleeper's schedule array.
-func ParseSleeperSchedule(r io.Reader) (map[int][]Game, error) {
+// ParseSleeperSchedule decodes Sleeper's schedule array. A row that can't be
+// read is returned as an error for its week, so other weeks still load.
+func ParseSleeperSchedule(r io.Reader) (map[int][]Game, map[int]error, error) {
 	var rows []struct {
 		Week   int    `json:"week"`
 		GameID string `json:"game_id"`
@@ -238,21 +244,24 @@ func ParseSleeperSchedule(r io.Reader) (map[int][]Game, error) {
 		Home   string `json:"home"`
 	}
 	if err := json.NewDecoder(r).Decode(&rows); err != nil {
-		return nil, fmt.Errorf("decode sleeper schedule: %w", err)
+		return nil, nil, fmt.Errorf("decode sleeper schedule: %w", err)
 	}
 	out := map[int][]Game{}
+	weekErrs := map[int]error{}
 	for _, row := range rows {
 		away, err := normalizeTeam(row.Away)
-		if err != nil {
-			return nil, fmt.Errorf("sleeper week %d: %w", row.Week, err)
+		if err == nil {
+			var home string
+			if home, err = normalizeTeam(row.Home); err == nil {
+				out[row.Week] = append(out[row.Week], Game{ID: row.GameID, Away: away, Home: home})
+				continue
+			}
 		}
-		home, err := normalizeTeam(row.Home)
-		if err != nil {
-			return nil, fmt.Errorf("sleeper week %d: %w", row.Week, err)
+		if weekErrs[row.Week] == nil {
+			weekErrs[row.Week] = fmt.Errorf("sleeper: %w", err)
 		}
-		out[row.Week] = append(out[row.Week], Game{ID: row.GameID, Away: away, Home: home})
 	}
-	return out, nil
+	return out, weekErrs, nil
 }
 
 const nflverseRepo = "nflverse/nfldata"
@@ -260,11 +269,11 @@ const nflversePath = "data/games.csv"
 
 // NFLverseWeeks resolves the latest commit of nflverse's games file, fetches
 // the file at that commit, and returns the season's regular-season games
-// keyed by week, with the commit SHA.
-func (f *Fetcher) NFLverseWeeks(ctx context.Context, season string) (map[int][]Game, string, error) {
+// keyed by week, errors for weeks with unreadable rows, and the commit SHA.
+func (f *Fetcher) NFLverseWeeks(ctx context.Context, season string) (map[int][]Game, map[int]error, string, error) {
 	body, err := f.get(ctx, fmt.Sprintf("%s/repos/%s/commits?path=%s&per_page=1", f.GitHubAPI, nflverseRepo, nflversePath))
 	if err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
 	var commits []struct {
 		SHA string `json:"sha"`
@@ -272,19 +281,19 @@ func (f *Fetcher) NFLverseWeeks(ctx context.Context, season string) (map[int][]G
 	err = json.NewDecoder(body).Decode(&commits)
 	body.Close()
 	if err != nil {
-		return nil, "", fmt.Errorf("decode nflverse commits: %w", err)
+		return nil, nil, "", fmt.Errorf("decode nflverse commits: %w", err)
 	}
 	if len(commits) == 0 || commits[0].SHA == "" {
-		return nil, "", errors.New("nflverse: no commit found for games file")
+		return nil, nil, "", errors.New("nflverse: no commit found for games file")
 	}
 	sha := commits[0].SHA
 	body, err = f.get(ctx, fmt.Sprintf("%s/%s/%s/%s", f.GitHubRaw, nflverseRepo, sha, nflversePath))
 	if err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
 	defer body.Close()
-	weeks, err := ParseNFLverseGames(body, season)
-	return weeks, sha, err
+	weeks, weekErrs, err := ParseNFLverseGames(body, season)
+	return weeks, weekErrs, sha, err
 }
 
 var eastern = func() *time.Location {
@@ -296,13 +305,15 @@ var eastern = func() *time.Location {
 }()
 
 // ParseNFLverseGames reads nflverse's games.csv and returns the season's
-// regular-season games by week. gameday and gametime are US Eastern.
-func ParseNFLverseGames(r io.Reader, season string) (map[int][]Game, error) {
+// regular-season games by week. gameday and gametime are US Eastern. A row
+// that can't be read is returned as an error for its week, so other weeks
+// still load; a bad header or week number fails the whole file.
+func ParseNFLverseGames(r io.Reader, season string) (map[int][]Game, map[int]error, error) {
 	cr := csv.NewReader(r)
 	cr.ReuseRecord = true
 	header, err := cr.Read()
 	if err != nil {
-		return nil, fmt.Errorf("read nflverse header: %w", err)
+		return nil, nil, fmt.Errorf("read nflverse header: %w", err)
 	}
 	col := map[string]int{}
 	for i, h := range header {
@@ -310,17 +321,18 @@ func ParseNFLverseGames(r io.Reader, season string) (map[int][]Game, error) {
 	}
 	for _, need := range []string{"season", "game_type", "week", "gameday", "gametime", "away_team", "home_team"} {
 		if _, ok := col[need]; !ok {
-			return nil, fmt.Errorf("nflverse header lacks %q", need)
+			return nil, nil, fmt.Errorf("nflverse header lacks %q", need)
 		}
 	}
 	out := map[int][]Game{}
+	weekErrs := map[int]error{}
 	for {
 		rec, err := cr.Read()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return nil, fmt.Errorf("read nflverse: %w", err)
+			return nil, nil, fmt.Errorf("read nflverse: %w", err)
 		}
 		id := ""
 		if i, ok := col["game_id"]; ok {
@@ -331,21 +343,32 @@ func ParseNFLverseGames(r io.Reader, season string) (map[int][]Game, error) {
 		}
 		week, err := strconv.Atoi(rec[col["week"]])
 		if err != nil {
-			return nil, fmt.Errorf("nflverse week %q: %w", rec[col["week"]], err)
+			return nil, nil, fmt.Errorf("nflverse week %q: %w", rec[col["week"]], err)
 		}
-		away, err := normalizeTeam(rec[col["away_team"]])
+		g, err := nflverseGame(rec, col, id)
 		if err != nil {
-			return nil, fmt.Errorf("nflverse week %d: %w", week, err)
+			if weekErrs[week] == nil {
+				weekErrs[week] = err
+			}
+			continue
 		}
-		home, err := normalizeTeam(rec[col["home_team"]])
-		if err != nil {
-			return nil, fmt.Errorf("nflverse week %d: %w", week, err)
-		}
-		kickoff, err := time.ParseInLocation("2006-01-02 15:04", rec[col["gameday"]]+" "+rec[col["gametime"]], eastern)
-		if err != nil {
-			return nil, fmt.Errorf("nflverse %s at %s week %d: %w", away, home, week, err)
-		}
-		out[week] = append(out[week], Game{ID: id, Away: away, Home: home, Kickoff: kickoff.UTC(), TimeValid: true})
+		out[week] = append(out[week], g)
 	}
-	return out, nil
+	return out, weekErrs, nil
+}
+
+func nflverseGame(rec []string, col map[string]int, id string) (Game, error) {
+	away, err := normalizeTeam(rec[col["away_team"]])
+	if err != nil {
+		return Game{}, fmt.Errorf("nflverse: %w", err)
+	}
+	home, err := normalizeTeam(rec[col["home_team"]])
+	if err != nil {
+		return Game{}, fmt.Errorf("nflverse: %w", err)
+	}
+	kickoff, err := time.ParseInLocation("2006-01-02 15:04", rec[col["gameday"]]+" "+rec[col["gametime"]], eastern)
+	if err != nil {
+		return Game{}, fmt.Errorf("nflverse %s at %s: kickoff %q %q: %w", away, home, rec[col["gameday"]], rec[col["gametime"]], err)
+	}
+	return Game{ID: id, Away: away, Home: home, Kickoff: kickoff.UTC(), TimeValid: true}, nil
 }

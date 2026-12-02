@@ -59,11 +59,12 @@ func loadFeeds(t *testing.T) feeds {
 		f.espn[w] = e
 	}
 	var err error
-	if f.nflverse, err = nflschedule.ParseNFLverseGames(strings.NewReader(readFile(t, "nflverse_games.csv")), "2026"); err != nil {
-		t.Fatal(err)
+	var weekErrs map[int]error
+	if f.nflverse, weekErrs, err = nflschedule.ParseNFLverseGames(strings.NewReader(readFile(t, "nflverse_games.csv")), "2026"); err != nil || len(weekErrs) > 0 {
+		t.Fatal(err, weekErrs)
 	}
-	if f.sleeper, err = nflschedule.ParseSleeperSchedule(strings.NewReader(readFile(t, "sleeper_2026.json"))); err != nil {
-		t.Fatal(err)
+	if f.sleeper, weekErrs, err = nflschedule.ParseSleeperSchedule(strings.NewReader(readFile(t, "sleeper_2026.json"))); err != nil || len(weekErrs) > 0 {
+		t.Fatal(err, weekErrs)
 	}
 	return f
 }
@@ -349,12 +350,14 @@ func TestKickedOffGameIsLeftAlone(t *testing.T) {
 	if _, err := nflschedule.Apply(db, f.reconcile(t, 14), "sha1", beforeWeek13); err != nil {
 		t.Fatal(err)
 	}
-	// After Thursday's kickoff, both feeds show MIN at NE an hour later.
+	// During Thursday's game (ESPN shows it in progress), both feeds show
+	// MIN at NE an hour later.
 	espn := f.espn[14]
 	espn.Games = slices.Clone(espn.Games)
 	for i, g := range espn.Games {
 		if g.Home == "NE" {
 			espn.Games[i].Kickoff = g.Kickoff.Add(time.Hour)
+			espn.Games[i].Started = true
 		}
 	}
 	nv := slices.Clone(f.nflverse[14])
@@ -371,7 +374,7 @@ func TestKickedOffGameIsLeftAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Kept) != 1 || !strings.Contains(res.Kept[0], "kicked off") {
+	if len(res.Kept) != 1 || !strings.Contains(res.Kept[0], "started") {
 		t.Fatalf("kept %v", res.Kept)
 	}
 	if ne := kickoffFor(t, storedWeek(t, db, 14), "NE"); !ne.KickoffAt.Equal(time.Date(2026, 12, 11, 1, 15, 0, 0, time.UTC)) {
@@ -502,15 +505,15 @@ func TestParseRejects(t *testing.T) {
 		t.Error("unknown espn team code must be rejected")
 	}
 	csv := "season,game_type,week,gameday,gametime,away_team,home_team\n2026,REG,14,2026-12-13,13:00,ZZZ,DET\n"
-	if _, err := nflschedule.ParseNFLverseGames(strings.NewReader(csv), "2026"); err == nil {
-		t.Error("unknown nflverse team code must be rejected")
+	if _, weekErrs, err := nflschedule.ParseNFLverseGames(strings.NewReader(csv), "2026"); err != nil || weekErrs[14] == nil {
+		t.Errorf("unknown nflverse team code must fail week 14: %v %v", err, weekErrs)
 	}
 }
 
 func TestNFLverseTimesAreEastern(t *testing.T) {
 	csv := "season,game_type,week,gameday,gametime,away_team,home_team\n" +
 		"2026,REG,14,2026-12-13,13:00,TEN,DET\n2026,REG,18,2027-01-10,20:20,SEA,LA\n2026,PRE,1,2026-08-10,19:00,SEA,LA\n"
-	weeks, err := nflschedule.ParseNFLverseGames(strings.NewReader(csv), "2026")
+	weeks, _, err := nflschedule.ParseNFLverseGames(strings.NewReader(csv), "2026")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -552,7 +555,7 @@ func TestRefreshFromFeeds(t *testing.T) {
 	f := &nflschedule.Fetcher{HTTP: srv.Client(), ESPNBase: srv.URL + "/espn", SleeperBase: srv.URL, GitHubAPI: srv.URL, GitHubRaw: srv.URL}
 
 	db := openDB(t)
-	rep, err := nflschedule.Refresh(context.Background(), db, f, "2026", 13, beforeWeek13)
+	rep, err := nflschedule.Refresh(context.Background(), db, f, "2026", 13, func() time.Time { return beforeWeek13 })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -568,5 +571,294 @@ func TestRefreshFromFeeds(t *testing.T) {
 	db.Where("week = 14").First(&rev)
 	if rev.NFLverseSHA != "abc123" {
 		t.Errorf("revision sha %q", rev.NFLverseSHA)
+	}
+}
+
+// feedServer serves the testdata feeds, with optional edits to the nflverse
+// and Sleeper files.
+func feedServer(t *testing.T, editNFLverse, editSleeper func(string) string) *nflschedule.Fetcher {
+	t.Helper()
+	if editNFLverse == nil {
+		editNFLverse = func(s string) string { return s }
+	}
+	if editSleeper == nil {
+		editSleeper = func(s string) string { return s }
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/espn", func(w http.ResponseWriter, r *http.Request) {
+		name := "espn_week" + r.URL.Query().Get("week") + ".json"
+		if _, err := os.Stat("testdata/" + name); err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Write([]byte(readFile(t, name)))
+	})
+	mux.HandleFunc("/schedule/nfl/regular/2026", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(editSleeper(readFile(t, "sleeper_2026.json"))))
+	})
+	mux.HandleFunc("/repos/nflverse/nfldata/commits", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`[{"sha":"abc123"}]`))
+	})
+	mux.HandleFunc("/nflverse/nfldata/abc123/data/games.csv", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(editNFLverse(readFile(t, "nflverse_games.csv"))))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return &nflschedule.Fetcher{HTTP: srv.Client(), ESPNBase: srv.URL + "/espn", SleeperBase: srv.URL, GitHubAPI: srv.URL, GitHubRaw: srv.URL}
+}
+
+// A bad row in one week must not stop other weeks from loading.
+func TestBadFeedRowFailsOnlyItsWeek(t *testing.T) {
+	for name, f := range map[string]*nflschedule.Fetcher{
+		"blank nflverse week 18 time": feedServer(t, func(s string) string {
+			return strings.Replace(s, "2027-01-10,Sunday,13:00,NYJ", "2027-01-10,Sunday,,NYJ", 1)
+		}, nil),
+		"unknown sleeper week 18 team": feedServer(t, nil, func(s string) string {
+			i := strings.Index(s, `"week": 18`)
+			return s[:i] + strings.Replace(s[i:], `"away": "NYJ"`, `"away": "XXX"`, 1)
+		}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := openDB(t)
+			rep, err := refreshAt(db, f, beforeWeek13)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rep.FailedWeeks) == 0 || !slices.ContainsFunc(rep.FailedWeeks, func(s string) bool { return strings.HasPrefix(s, "18:") }) {
+				t.Fatalf("week 18 should fail: %v", rep.FailedWeeks)
+			}
+			if s := storedWeek(t, db, 14); len(s.Kickoffs) != 30 {
+				t.Fatalf("week 14 has %d kickoff rows", len(s.Kickoffs))
+			}
+		})
+	}
+}
+
+// A postponed game must stop triggering captures at its old time, and take
+// its new time once both feeds agree, even after the old time has passed.
+func TestPostponedGameLosesOldWindowAndTakesNewTime(t *testing.T) {
+	f := loadFeeds(t)
+	db := openDB(t)
+	if _, err := nflschedule.Apply(db, f.reconcile(t, 14), "sha1", beforeWeek13); err != nil {
+		t.Fatal(err)
+	}
+	oldKickoff := time.Date(2026, 12, 11, 1, 15, 0, 0, time.UTC)
+
+	espn := f.espn[14]
+	espn.Games = slices.Clone(espn.Games)
+	for i, g := range espn.Games {
+		if g.Home == "NE" {
+			espn.Games[i].Postponed = true
+		}
+	}
+	w, err := nflschedule.Reconcile("2026", 14, espn, f.nflverse[14], f.sleeper[14])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nflschedule.Apply(db, w, "sha2", oldKickoff.Add(-3*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if ne := kickoffFor(t, storedWeek(t, db, 14), "NE"); ne.Verified {
+		t.Fatalf("postponed game still confirmed: %+v", ne)
+	}
+
+	// Rescheduled to Saturday 1:00 PM ET; both feeds agree, ESPN shows it scheduled.
+	newKickoff := time.Date(2026, 12, 12, 18, 0, 0, 0, time.UTC)
+	espn.Games = slices.Clone(f.espn[14].Games)
+	for i, g := range espn.Games {
+		if g.Home == "NE" {
+			espn.Games[i].Kickoff = newKickoff
+		}
+	}
+	nv := slices.Clone(f.nflverse[14])
+	for i, g := range nv {
+		if g.Home == "NE" {
+			nv[i].Kickoff = newKickoff
+		}
+	}
+	w, err = nflschedule.Reconcile("2026", 14, espn, nv, f.sleeper[14])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nflschedule.Apply(db, w, "sha3", oldKickoff.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if ne := kickoffFor(t, storedWeek(t, db, 14), "NE"); !ne.Verified || !ne.KickoffAt.Equal(newKickoff) {
+		t.Fatalf("rescheduled game %+v", ne)
+	}
+}
+
+// History must match the live row when a hand-loaded week is unchanged.
+func TestUnchangedHandLoadedRowKeepsSourceInHistory(t *testing.T) {
+	f := loadFeeds(t)
+	db := openDB(t)
+	w := f.reconcile(t, 13)
+	for i := range w.Kickoffs {
+		w.Kickoffs[i].Source = "nfl.com"
+	}
+	if err := kickoffs.Replace(db, kickoffs.Schedule{Kickoffs: w.Kickoffs, Byes: w.Byes}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nflschedule.Apply(db, f.reconcile(t, 13), "sha1", beforeWeek13); err != nil {
+		t.Fatal(err)
+	}
+	asOf, err := nflschedule.AsOf(db, "2026", 13, beforeWeek13)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k := kickoffFor(t, asOf, "KC"); k.Source != "nfl.com" {
+		t.Errorf("history says %q, live row says nfl.com", k.Source)
+	}
+}
+
+func refreshAt(db *gorm.DB, f *nflschedule.Fetcher, now time.Time) (nflschedule.Report, error) {
+	return nflschedule.Refresh(context.Background(), db, f, "2026", 13, func() time.Time { return now })
+}
+
+// History must not claim a schedule was known before the feeds behind it
+// were read: a revision takes effect after ESPN's response arrived.
+func TestRevisionTakesEffectAfterFeedsAreRead(t *testing.T) {
+	var served time.Time
+	f := feedServer(t, nil, nil)
+	inner := f.HTTP.Transport
+	if inner == nil {
+		inner = http.DefaultTransport
+	}
+	f.HTTP.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		resp, err := inner.RoundTrip(r)
+		if strings.Contains(r.URL.Path, "/espn") && r.URL.Query().Get("week") == "14" {
+			time.Sleep(20 * time.Millisecond)
+			served = time.Now()
+		}
+		return resp, err
+	})
+	db := openDB(t)
+	if _, err := nflschedule.Refresh(context.Background(), db, f, "2026", 13, time.Now); err != nil {
+		t.Fatal(err)
+	}
+	var rev models.NFLScheduleRevision
+	if err := db.Where("week = 14").First(&rev).Error; err != nil {
+		t.Fatal(err)
+	}
+	if rev.ObservedAt.Before(served) {
+		t.Errorf("week 14 observed at %v, before ESPN served it at %v", rev.ObservedAt, served)
+	}
+	if rev.FeedsReadAt == nil || rev.FeedsReadAt.After(rev.ObservedAt) {
+		t.Errorf("feeds read at %v, observed at %v", rev.FeedsReadAt, rev.ObservedAt)
+	}
+	if early, _ := nflschedule.AsOf(db, "2026", 14, served.Add(-time.Millisecond)); len(early.Kickoffs) != 0 {
+		t.Errorf("as of before ESPN answered, history has %d kickoff rows", len(early.Kickoffs))
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// A refresh whose feeds were read before those of an already-applied result
+// must not overwrite it.
+func TestOlderFeedReadDoesNotOverwriteNewer(t *testing.T) {
+	f := loadFeeds(t)
+	db := openDB(t)
+	older, newer := beforeWeek13, beforeWeek13.Add(time.Minute)
+
+	// The newer run sees DET flexed to 4:25 PM ET and applies first.
+	flexed := time.Date(2026, 12, 13, 21, 25, 0, 0, time.UTC)
+	espn := f.espn[14]
+	espn.Games = slices.Clone(espn.Games)
+	for i, g := range espn.Games {
+		if g.Home == "DET" {
+			espn.Games[i].Kickoff = flexed
+		}
+	}
+	nv := slices.Clone(f.nflverse[14])
+	for i, g := range nv {
+		if g.Home == "DET" {
+			nv[i].Kickoff = flexed
+		}
+	}
+	wNew, err := nflschedule.Reconcile("2026", 14, espn, nv, f.sleeper[14])
+	if err != nil {
+		t.Fatal(err)
+	}
+	wNew.FeedsReadAt = newer
+	if _, err := nflschedule.Apply(db, wNew, "sha2", newer.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	// The older run, still holding the pre-flex time, commits last.
+	wOld := f.reconcile(t, 14)
+	wOld.FeedsReadAt = older
+	res, err := nflschedule.Apply(db, wOld, "sha1", newer.Add(2*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Skipped == "" || res.Changed {
+		t.Fatalf("stale result applied: %+v", res)
+	}
+	if det := kickoffFor(t, storedWeek(t, db, 14), "DET"); !det.KickoffAt.Equal(flexed) {
+		t.Errorf("DET reverted to %v", det.KickoffAt)
+	}
+	asOf, err := nflschedule.AsOf(db, "2026", 14, newer.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if det := kickoffFor(t, asOf, "DET"); !det.KickoffAt.Equal(flexed) {
+		t.Errorf("history says DET at %v", det.KickoffAt)
+	}
+}
+
+// A confirmed game whose kickoff passed without ESPN ever showing it started
+// (postponed between refreshes) takes its new time once both feeds agree.
+func TestPassedKickoffWithoutStartTakesNewTime(t *testing.T) {
+	f := loadFeeds(t)
+	db := openDB(t)
+	if _, err := nflschedule.Apply(db, f.reconcile(t, 14), "sha1", beforeWeek13); err != nil {
+		t.Fatal(err)
+	}
+	newKickoff := time.Date(2026, 12, 12, 18, 0, 0, 0, time.UTC)
+	espn := f.espn[14]
+	espn.Games = slices.Clone(espn.Games)
+	for i, g := range espn.Games {
+		if g.Home == "NE" {
+			espn.Games[i].Kickoff = newKickoff
+		}
+	}
+	nv := slices.Clone(f.nflverse[14])
+	for i, g := range nv {
+		if g.Home == "NE" {
+			nv[i].Kickoff = newKickoff
+		}
+	}
+	w, err := nflschedule.Reconcile("2026", 14, espn, nv, f.sleeper[14])
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterOldKickoff := time.Date(2026, 12, 11, 3, 0, 0, 0, time.UTC)
+	res, err := nflschedule.Apply(db, w, "sha2", afterOldKickoff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ne := kickoffFor(t, storedWeek(t, db, 14), "NE"); !ne.Verified || !ne.KickoffAt.Equal(newKickoff) {
+		t.Fatalf("NE %+v, kept %v", ne, res.Kept)
+	}
+}
+
+func TestESPNGameState(t *testing.T) {
+	in := readFile(t, "espn_week14.json")
+	in = strings.Replace(in, `"name": "STATUS_SCHEDULED"`, `"name": "STATUS_IN_PROGRESS", "state": "in"`, 1)
+	in = strings.Replace(in, `"name": "STATUS_SCHEDULED"`, `"name": "STATUS_POSTPONED", "state": "post"`, 1)
+	w, err := nflschedule.ParseESPNWeek(strings.NewReader(in), "2026", 14)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g := w.Games[0]; !g.Started || g.Postponed {
+		t.Errorf("in-progress game %+v", g)
+	}
+	if g := w.Games[1]; g.Started || !g.Postponed {
+		t.Errorf("postponed game %+v", g)
+	}
+	if g := w.Games[2]; g.Started || g.Postponed {
+		t.Errorf("scheduled game %+v", g)
 	}
 }

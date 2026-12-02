@@ -22,6 +22,9 @@ CREATE TABLE nfl_schedule_revisions (
     espn_game_id       TEXT        NOT NULL DEFAULT '',
     nflverse_game_id   TEXT        NOT NULL DEFAULT '',
     sleeper_game_id    TEXT        NOT NULL DEFAULT '',
+    -- When the oldest feed behind the row was read (null for hand-loaded
+    -- rows), and when the row took effect in nfl_kickoffs / nfl_team_byes.
+    feeds_read_at      TIMESTAMPTZ,
     observed_at        TIMESTAMPTZ NOT NULL
 );
 

@@ -48,12 +48,15 @@ No run waits for a kickoff. The worker host pins each execution to its build and
 - nflverse's `data/games.csv`, fetched at the commit the GitHub API names as its latest. Times are US Eastern.
 - Sleeper's `/schedule/nfl/regular/YYYY`: matchups and dates only.
 
-Team codes are mapped to Sleeper's (ESPN `WSH`, nflverse `LA`); an unknown code fails the week. A week is left as stored, and reported, unless ESPN covers each of the 32 teams exactly once and all three feeds list the same matchups (home and away may differ at neutral sites). Otherwise:
+Team codes are mapped to Sleeper's (ESPN `WSH`, nflverse `LA`). A row that can't be read (an unknown code, a blank time) fails only its own week; other weeks still load. A week is left as stored, and reported, unless ESPN covers each of the 32 teams exactly once and all three feeds list the same matchups (home and away may differ at neutral sites). Otherwise:
 
 - A game is confirmed (`verified`) when ESPN marks its time valid, it is not postponed or canceled, and nflverse has the same matchup at the same kickoff. An unset time stores nflverse's candidate, unverified. A disagreement stores ESPN's time, unverified.
 - ESPN's bye list becomes the week's byes, so a complete week has every team confirmed or on bye.
-- A team whose stored confirmed game has kicked off keeps its row, an unverified result never replaces a confirmed game for the same matchup, and a complete week is never replaced by an incomplete one.
-- The tables are rewritten only when a row changes. Captures already taken are never rewritten; replay checks the current schedule.
+- A confirmed game keeps its row once its kickoff has passed and ESPN shows it in progress or final. A passed kickoff alone doesn't lock it, so a game postponed between runs still takes its new time.
+- A postponed or canceled game is written unverified, so its old window stops triggering captures, and it takes its new time once both feeds agree.
+- Otherwise an unverified result never replaces a confirmed game for the same matchup, and a complete week is never replaced by an incomplete one (postponed games excepted).
+- Each week is read, merged and written in one transaction holding a per-week advisory lock, so overlapping runs (a manual start during a scheduled one) apply one at a time. A run whose feeds were read before those of the last applied result skips the week.
+- The tables are rewritten only when a row changes; a row the feeds agree with keeps its source. Captures already taken are never rewritten; replay checks the current schedule.
 
 The workflow fails, after loading every week it can, when a week failed its checks or the feeds disagree on a set kickoff or show a postponed game. Unset times alone are not a failure. Run it by hand with:
 
@@ -63,7 +66,7 @@ temporal workflow start --task-queue sleeper-projections --type NFLScheduleRefre
 
 ### Schedule history
 
-Each change to a team's stored row, or to what ESPN or nflverse said about its game, adds a row to `nfl_schedule_revisions` with the observation time, both feeds' kickoffs and the nflverse commit. Migration 037 seeds it from the weeks already loaded. `nflschedule.AsOf(db, season, week, t)` returns the week as it was stored at `t`, so a later flex does not change what was known before it.
+Each change to a team's stored row, or to what ESPN or nflverse said about its game, adds a row to `nfl_schedule_revisions` with both feeds' kickoffs, each feed's game ID, the nflverse commit, when the feeds were read (`feeds_read_at`) and when the row took effect (`observed_at`, after the feeds were read). Migration 037 seeds it from the weeks already loaded. `nflschedule.AsOf(db, season, week, t)` returns the week as it was stored at `t`, so a later flex does not change what was known before it.
 
 ## Replay eligibility
 

@@ -27,9 +27,9 @@ type RefreshNFLScheduleParams struct {
 // RefreshNFLSchedule reads ESPN, nflverse and Sleeper and applies every week
 // from FromWeek through Week 18.
 func (a *ScheduleActivities) RefreshNFLSchedule(ctx context.Context, p RefreshNFLScheduleParams) (nflschedule.Report, error) {
-	now := time.Now()
+	clock := time.Now
 	if a.Now != nil {
-		now = a.Now()
+		clock = a.Now
 	}
-	return nflschedule.Refresh(ctx, a.DB, a.Fetcher, p.Season, p.FromWeek, now)
+	return nflschedule.Refresh(ctx, a.DB, a.Fetcher, p.Season, p.FromWeek, clock)
 }

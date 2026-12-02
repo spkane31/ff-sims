@@ -29,6 +29,13 @@ type Week struct {
 	Kickoffs     []models.NFLKickoff
 	Byes         []models.NFLTeamBye
 	Observations map[string]Observation
+	// Postponed and Started hold, by team, ESPN's postponed and
+	// in-progress-or-final flags for that team's game.
+	Postponed map[string]bool
+	Started   map[string]bool
+	// FeedsReadAt is when the oldest of the feeds behind this week was read.
+	// Apply uses it to reject results older than ones already applied.
+	FeedsReadAt time.Time
 	// Unconfirmed explains each game left unverified.
 	Unconfirmed []string
 	// Disagreements is the part of Unconfirmed that needs attention: feeds
@@ -43,7 +50,8 @@ type Week struct {
 // one is verified only when ESPN marks its time valid, it is not postponed,
 // and nflverse has the same matchup at the same kickoff.
 func Reconcile(season string, week int, espn ESPNWeek, nflverse, sleeper []Game) (Week, error) {
-	out := Week{Season: season, Week: week, Observations: map[string]Observation{}}
+	out := Week{Season: season, Week: week, Observations: map[string]Observation{},
+		Postponed: map[string]bool{}, Started: map[string]bool{}}
 
 	seen := map[string]string{}
 	claim := func(team, what string) error {
@@ -122,6 +130,8 @@ func Reconcile(season string, week int, espn ESPNWeek, nflverse, sleeper []Game)
 				KickoffAt: kickoff, Verified: verified, Source: Source,
 			})
 			out.Observations[side[0]] = obs
+			out.Postponed[side[0]] = g.Postponed
+			out.Started[side[0]] = g.Started
 		}
 	}
 	for _, t := range espn.Byes {

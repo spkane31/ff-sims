@@ -92,7 +92,10 @@ type NFLScheduleRevision struct {
 	ESPNGameID        string     `gorm:"column:espn_game_id"`
 	NFLverseGameID    string     `gorm:"column:nflverse_game_id"`
 	SleeperGameID     string     `gorm:"column:sleeper_game_id"`
-	ObservedAt        time.Time  `gorm:"column:observed_at"`
+	// FeedsReadAt is when the oldest feed behind this row was read;
+	// ObservedAt is when the row took effect.
+	FeedsReadAt *time.Time `gorm:"column:feeds_read_at"`
+	ObservedAt  time.Time  `gorm:"column:observed_at"`
 }
 
 func (NFLScheduleRevision) TableName() string { return "nfl_schedule_revisions" }

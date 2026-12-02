@@ -17,7 +17,8 @@ type Report struct {
 	FromWeek    int
 	NFLverseSHA string
 	Weeks       []ApplyResult
-	// FailedWeeks are weeks left as stored because the feeds failed checks.
+	// FailedWeeks are weeks left as stored because a feed could not be read
+	// for them or they failed their checks.
 	FailedWeeks []string
 }
 
@@ -33,20 +34,30 @@ func (r Report) Disagreements() []string {
 }
 
 // Refresh reads the feeds and applies every week from fromWeek through
-// Week 18. A feed that cannot be read at all fails the refresh; a week that
-// fails its checks is reported and the others still load.
-func Refresh(ctx context.Context, db *gorm.DB, f *Fetcher, season string, fromWeek int, now time.Time) (Report, error) {
+// Week 18. A feed that cannot be read at all fails the refresh; a bad row in
+// a feed, or a week that fails its checks, fails only that week. clock gives
+// the time each feed was read and each week took effect.
+func Refresh(ctx context.Context, db *gorm.DB, f *Fetcher, season string, fromWeek int, clock func() time.Time) (Report, error) {
 	rep := Report{Season: season, FromWeek: fromWeek}
-	sleeperWeeks, err := f.SleeperWeeks(ctx, season)
+	firstRead := clock()
+	sleeperWeeks, sleeperErrs, err := f.SleeperWeeks(ctx, season)
 	if err != nil {
 		return rep, fmt.Errorf("sleeper schedule: %w", err)
 	}
-	nflverseWeeks, sha, err := f.NFLverseWeeks(ctx, season)
+	nflverseWeeks, nflverseErrs, sha, err := f.NFLverseWeeks(ctx, season)
 	if err != nil {
 		return rep, fmt.Errorf("nflverse schedule: %w", err)
 	}
 	rep.NFLverseSHA = sha
 	for week := max(fromWeek, 1); week <= LastRegularSeasonWeek; week++ {
+		if err := nflverseErrs[week]; err != nil {
+			rep.FailedWeeks = append(rep.FailedWeeks, fmt.Sprintf("%d: %v", week, err))
+			continue
+		}
+		if err := sleeperErrs[week]; err != nil {
+			rep.FailedWeeks = append(rep.FailedWeeks, fmt.Sprintf("%d: %v", week, err))
+			continue
+		}
 		espn, err := f.ESPNWeek(ctx, season, week)
 		if err != nil {
 			rep.FailedWeeks = append(rep.FailedWeeks, fmt.Sprintf("%d: espn: %v", week, err))
@@ -57,7 +68,10 @@ func Refresh(ctx context.Context, db *gorm.DB, f *Fetcher, season string, fromWe
 			rep.FailedWeeks = append(rep.FailedWeeks, fmt.Sprintf("%d: %v", week, err))
 			continue
 		}
-		res, err := Apply(db, w, sha, now)
+		// Sleeper and nflverse were read before ESPN, so the week's
+		// information is as old as the start of the run.
+		w.FeedsReadAt = firstRead
+		res, err := Apply(db, w, sha, clock())
 		if err != nil {
 			return rep, fmt.Errorf("apply week %d: %w", week, err)
 		}
