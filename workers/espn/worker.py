@@ -36,6 +36,7 @@ from activities.credentials import get_any_espn_credentials, get_espn_credential
 from activities.draft import fetch_and_upsert_draft, mark_draft_fetched
 from activities.expected_wins import calculate_and_store_expected_wins, get_matchup_years
 from activities.player_status import mark_players_updated, update_active_players
+from activities.roster_snapshots import capture_roster_snapshot
 from activities.schedule import fetch_and_upsert_schedule, mark_schedule_fetched
 from activities.teams import fetch_and_upsert_teams, mark_teams_fetched
 from activities.transactions import fetch_and_upsert_transactions, mark_transactions_fetched
@@ -45,6 +46,7 @@ from workflows.draft import ESPNDraftSyncWorkflow
 from workflows.expected_wins import ExpectedWinsBackfillWorkflow
 from workflows.league_sync import LeagueESPNSyncWorkflow
 from workflows.player_status import ESPNPlayerStatusSyncWorkflow
+from workflows.roster_snapshots import ESPNRosterSnapshotWorkflow
 from workflows.schedule import ESPNScheduleSyncWorkflow
 from workflows.teams import ESPNTeamSyncWorkflow
 from workflows.transactions import ESPNTransactionSyncWorkflow
@@ -94,6 +96,7 @@ async def main() -> None:
         get_any_espn_credentials,
         fetch_and_upsert_teams,
         mark_teams_fetched,
+        capture_roster_snapshot,
         fetch_and_upsert_schedule,
         mark_schedule_fetched,
         fetch_and_upsert_draft,
@@ -110,6 +113,7 @@ async def main() -> None:
         ESPNSyncDispatcher,
         LeagueESPNSyncWorkflow,
         ESPNTeamSyncWorkflow,
+        ESPNRosterSnapshotWorkflow,
         ESPNScheduleSyncWorkflow,
         ESPNDraftSyncWorkflow,
         ESPNTransactionSyncWorkflow,
