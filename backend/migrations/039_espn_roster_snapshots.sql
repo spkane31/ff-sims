@@ -1,5 +1,9 @@
 -- +goose Up
 
+-- slot_counts maps ESPN lineup slot IDs (JSON string keys) to counts.
+-- scoring_items retains ESPN scoringSettings.scoringItems, including pointsOverrides.
+-- rosters is an array of {team_id, players}, with internal team IDs and
+-- {espn_id, lineup_slot_id, eligible_slot_ids} for each roster member.
 CREATE TABLE espn_roster_snapshots (
     league_id           BIGINT NOT NULL REFERENCES leagues (id),
     season              INTEGER NOT NULL,

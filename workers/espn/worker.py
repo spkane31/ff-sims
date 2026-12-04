@@ -3,7 +3,8 @@ ESPN Temporal worker entry point.
 
 Connects to Temporal Cloud (TEMPORAL_NAMESPACE_ENDPOINT set) or a local dev server,
 registers all ESPN workflows and activities on the 'espn-sync' task queue, creates the
-weekly Tuesday 8 AM EST schedule (idempotent), then polls indefinitely.
+weekly Tuesday 8 AM EST schedule and the configured daily roster schedule (idempotent),
+then polls indefinitely.
 
 Temporal Cloud env vars:
   TEMPORAL_NAMESPACE_ENDPOINT     e.g. ff-sims.b3i2g.tmprl-test.cloud:7233
@@ -16,9 +17,11 @@ Local dev server fallback:
 
 Database:
   DATABASE_URL                 PostgreSQL connection string
+  ESPN_ROSTER_SNAPSHOT_LEAGUE_ID  API league ID for daily snapshots (optional)
 """
 import asyncio
 import logging
+import os
 from concurrent.futures import ThreadPoolExecutor
 
 from dotenv import load_dotenv
@@ -26,6 +29,7 @@ from temporalio.client import (
     Client,
     Schedule,
     ScheduleActionStartWorkflow,
+    ScheduleAlreadyRunningError,
     ScheduleCalendarSpec,
     ScheduleRange,
     ScheduleSpec,
@@ -46,7 +50,7 @@ from workflows.draft import ESPNDraftSyncWorkflow
 from workflows.expected_wins import ExpectedWinsBackfillWorkflow
 from workflows.league_sync import LeagueESPNSyncWorkflow
 from workflows.player_status import ESPNPlayerStatusSyncWorkflow
-from workflows.roster_snapshots import ESPNRosterSnapshotWorkflow
+from workflows.roster_snapshots import ESPNRosterSnapshotWorkflow, RosterSnapshotParams
 from workflows.schedule import ESPNScheduleSyncWorkflow
 from workflows.teams import ESPNTeamSyncWorkflow
 from workflows.transactions import ESPNTransactionSyncWorkflow
@@ -86,9 +90,37 @@ async def register_schedule(client: Client) -> None:
         logger.info("Schedule %s already exists, skipping: %s", SCHEDULE_ID, exc)
 
 
+async def register_roster_snapshot_schedule(client: Client) -> None:
+    configured_id = os.getenv("ESPN_ROSTER_SNAPSHOT_LEAGUE_ID")
+    if not configured_id:
+        return
+    league_id = int(configured_id)
+    schedule_id = f"espn-roster-snapshot-{league_id}"
+    try:
+        await client.create_schedule(
+            schedule_id,
+            Schedule(
+                action=ScheduleActionStartWorkflow(
+                    ESPNRosterSnapshotWorkflow.run,
+                    RosterSnapshotParams(league_id=league_id),
+                    id=schedule_id,
+                    task_queue=TASK_QUEUE,
+                ),
+                spec=ScheduleSpec(
+                    calendars=[ScheduleCalendarSpec(hour=[ScheduleRange(11)])],
+                    time_zone_name="UTC",
+                ),
+            ),
+        )
+    except ScheduleAlreadyRunningError:
+        return
+    logger.info("Registered schedule %s", schedule_id)
+
+
 async def main() -> None:
     client = await create_client()
     await register_schedule(client)
+    await register_roster_snapshot_schedule(client)
 
     all_activities = [
         get_espn_leagues,
