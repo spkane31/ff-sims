@@ -150,6 +150,27 @@ func TestOptimize(t *testing.T) {
 			points: 20, filled: 1,
 		},
 		{
+			name: "a projection just below zero loses to an empty slot",
+			in: lineup.Input{
+				Slots:   slots("QB", "D/ST"),
+				Players: []lineup.Player{p(1, 20, "QB"), p(2, -0.0004, "D/ST")},
+			},
+			want:   a("QB", 1, "D/ST", 0),
+			points: 20, filled: 1,
+		},
+		{
+			name: "filling a slot outranks retention",
+			// Keeping player 10 at RB would leave FLEX empty, so 10 moves to
+			// FLEX to make room for the zero-point RB.
+			in: lineup.Input{
+				Slots:    slots("RB", "FLEX"),
+				Players:  []lineup.Player{p(10, 15, "RB", "FLEX"), p(20, 0, "RB")},
+				Previous: a("RB", 10, "FLEX", 0),
+			},
+			want:   a("RB", 20, "FLEX", 10),
+			points: 15, filled: 2,
+		},
+		{
 			name: "fractional points decide",
 			in: lineup.Input{
 				Slots:   slots("WR"),
@@ -291,7 +312,7 @@ func TestOptimizeMatchesExhaustiveSearch(t *testing.T) {
 }
 
 // exhaustive tries every lineup and applies Optimize's ranking directly:
-// rounded points, then filled slots, then retained slots, then IDs in slot
+// players below zero never start, then rounded points, then filled slots, then retained slots, then IDs in slot
 // order with an empty slot last.
 func exhaustive(in lineup.Input) []lineup.Assignment {
 	type score struct{ milli, filled, retained int64 }
@@ -346,7 +367,7 @@ func exhaustive(in lineup.Input) []lineup.Assignment {
 		cur[i] = lineup.Assignment{Slot: in.Slots[i]}
 		walk(i+1, sc)
 		for _, pl := range in.Players {
-			if used[pl.ID] || !slices.Contains(pl.Eligible, in.Slots[i]) {
+			if used[pl.ID] || pl.Points < 0 || !slices.Contains(pl.Eligible, in.Slots[i]) {
 				continue
 			}
 			next := score{sc.milli + int64(math.Round(pl.Points*1000)), sc.filled + 1, sc.retained}

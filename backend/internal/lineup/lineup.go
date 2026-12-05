@@ -48,9 +48,9 @@ type Lineup struct {
 // thousandths, and lineups are compared by the total of those rounded points,
 // then by filled slots, then by how many players keep a pre-trade slot of the
 // same type. Remaining ties go to the lineup with the smallest player IDs read
-// in slot order, where an empty slot sorts after a filled one. A player whose
-// points round below zero (below -0.0005) loses to an empty slot, because
-// points rank ahead of filled slots.
+// in slot order, where an empty slot sorts after a filled one. A player with
+// points below zero never starts, even when they round to zero, because points
+// rank ahead of filled slots. A player with exactly zero fills an empty slot.
 func Optimize(in Input) (Lineup, error) {
 	seen := make(map[int64]bool, len(in.Players))
 	for _, pl := range in.Players {
@@ -83,8 +83,9 @@ func Optimize(in Input) (Lineup, error) {
 
 	// One integer weight per slot-player pair folds the three ranked levels
 	// together: points dominate, then the filled bonus (at most S in total),
-	// then the retention bonus (at most S in total). A pair with weight <= 0
-	// is never better than leaving the slot empty, so it is not allowed.
+	// then the retention bonus (at most S in total). A player below zero is
+	// never better than an empty slot, so the sign is checked before rounding
+	// and such pairs are not allowed.
 	slotCount := int64(len(in.Slots))
 	milli := make([]int64, len(players))
 	weights := make([][]int64, len(in.Slots)) // weights[slot][player]; 0 means not allowed
@@ -94,16 +95,14 @@ func Optimize(in Input) (Lineup, error) {
 	for i, slot := range in.Slots {
 		weights[i] = make([]int64, len(players))
 		for j, pl := range players {
-			if !eligible(pl, slot) {
+			if pl.Points < 0 || !eligible(pl, slot) {
 				continue
 			}
 			wt := milli[j]*(slotCount+1)*(slotCount+1) + (slotCount + 1)
 			if retained[pl.ID][slot] {
 				wt++
 			}
-			if wt > 0 {
-				weights[i][j] = wt
-			}
+			weights[i][j] = wt
 		}
 	}
 
