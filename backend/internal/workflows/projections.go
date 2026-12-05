@@ -102,7 +102,7 @@ type PregameCaptureReport struct {
 	FailedWindows []string
 }
 
-// ProjectionPregameCapture runs every five minutes and captures each window
+// ProjectionPregameCapture runs every 30 minutes and captures each window
 // that is due: within 60 minutes of kickoff and not yet covered. It never
 // waits for a window. Workers pin executions to their build and a deploy stops
 // the old build, so a run sleeping toward kickoff would be stranded; here the
