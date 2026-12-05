@@ -47,6 +47,16 @@ class ESPNRosterSnapshotWorkflow:
         )
 
 
+MAX_CONCURRENT_CAPTURES = 2
+
+
+def _failure_type(error: BaseException) -> str:
+    # Child failures wrap the activity's ApplicationError; report its type (e.g. ESPNHTTP401).
+    while error.__cause__ is not None:
+        error = error.__cause__
+    return getattr(error, "type", None) or type(error).__name__
+
+
 @workflow.defn
 class ESPNRosterSnapshotDispatcher:
     @workflow.run
@@ -58,21 +68,29 @@ class ESPNRosterSnapshotDispatcher:
             schedule_to_close_timeout=timedelta(minutes=30),
             retry_policy=DB_WRITE_RETRY,
         )
+        if not league_ids:
+            workflow.logger.warning("No eligible ESPN leagues for daily roster snapshots")
+            return 0
         run_id = workflow.info().first_execution_run_id
-        results = await asyncio.gather(
-            *(
-                workflow.execute_child_workflow(
+        # Bound simultaneous ESPN requests and cross-league players-table writes.
+        slots = asyncio.Semaphore(MAX_CONCURRENT_CAPTURES)
+
+        async def capture(league_id: int) -> RosterSnapshotResult:
+            async with slots:
+                return await workflow.execute_child_workflow(
                     ESPNRosterSnapshotWorkflow.run,
                     RosterSnapshotParams(league_id, season),
                     id=f"espn-roster-snapshot-{league_id}-{run_id}",
                     execution_timeout=timedelta(hours=1),
                 )
-                for league_id in league_ids
-            ),
+
+        results = await asyncio.gather(
+            *(capture(league_id) for league_id in league_ids),
             return_exceptions=True,
         )
         failed = [
-            str(league_id) for league_id, result in zip(league_ids, results)
+            f"{league_id} ({_failure_type(result)})"
+            for league_id, result in zip(league_ids, results)
             if isinstance(result, BaseException)
         ]
         if failed:

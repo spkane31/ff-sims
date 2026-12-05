@@ -60,6 +60,7 @@ def _fetch_roster_data(external_id: str, season: int, espn_s2: str, swid: str):
     if response.status_code in (401, 403, 404):
         raise ApplicationError(
             f"ESPN roster request was rejected (HTTP {response.status_code})",
+            type=f"ESPNHTTP{response.status_code}",
             non_retryable=True,
         )
     response.raise_for_status()
