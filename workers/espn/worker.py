@@ -3,7 +3,7 @@ ESPN Temporal worker entry point.
 
 Connects to Temporal Cloud (TEMPORAL_NAMESPACE_ENDPOINT set) or a local dev server,
 registers all ESPN workflows and activities on the 'espn-sync' task queue, creates the
-weekly Tuesday 8 AM EST schedule and the configured daily roster schedule (idempotent),
+weekly Tuesday 8 AM EST schedule and the daily roster schedule (idempotent),
 then polls indefinitely.
 
 Temporal Cloud env vars:
@@ -17,11 +17,9 @@ Local dev server fallback:
 
 Database:
   DATABASE_URL                 PostgreSQL connection string
-  ESPN_ROSTER_SNAPSHOT_LEAGUE_ID  API league ID for daily snapshots (optional)
 """
 import asyncio
 import logging
-import os
 from concurrent.futures import ThreadPoolExecutor
 
 from dotenv import load_dotenv
@@ -40,7 +38,7 @@ from activities.credentials import get_any_espn_credentials, get_espn_credential
 from activities.draft import fetch_and_upsert_draft, mark_draft_fetched
 from activities.expected_wins import calculate_and_store_expected_wins, get_matchup_years
 from activities.player_status import mark_players_updated, update_active_players
-from activities.roster_snapshots import capture_roster_snapshot
+from activities.roster_snapshots import capture_roster_snapshot, get_espn_roster_league_ids
 from activities.schedule import fetch_and_upsert_schedule, mark_schedule_fetched
 from activities.teams import fetch_and_upsert_teams, mark_teams_fetched
 from activities.transactions import fetch_and_upsert_transactions, mark_transactions_fetched
@@ -50,7 +48,7 @@ from workflows.draft import ESPNDraftSyncWorkflow
 from workflows.expected_wins import ExpectedWinsBackfillWorkflow
 from workflows.league_sync import LeagueESPNSyncWorkflow
 from workflows.player_status import ESPNPlayerStatusSyncWorkflow
-from workflows.roster_snapshots import ESPNRosterSnapshotWorkflow, RosterSnapshotParams
+from workflows.roster_snapshots import ESPNRosterSnapshotDispatcher, ESPNRosterSnapshotWorkflow
 from workflows.schedule import ESPNScheduleSyncWorkflow
 from workflows.teams import ESPNTeamSyncWorkflow
 from workflows.transactions import ESPNTransactionSyncWorkflow
@@ -91,18 +89,13 @@ async def register_schedule(client: Client) -> None:
 
 
 async def register_roster_snapshot_schedule(client: Client) -> None:
-    configured_id = os.getenv("ESPN_ROSTER_SNAPSHOT_LEAGUE_ID")
-    if not configured_id:
-        return
-    league_id = int(configured_id)
-    schedule_id = f"espn-roster-snapshot-{league_id}"
+    schedule_id = "espn-roster-snapshots-daily"
     try:
         await client.create_schedule(
             schedule_id,
             Schedule(
                 action=ScheduleActionStartWorkflow(
-                    ESPNRosterSnapshotWorkflow.run,
-                    RosterSnapshotParams(league_id=league_id),
+                    ESPNRosterSnapshotDispatcher.run,
                     id=schedule_id,
                     task_queue=TASK_QUEUE,
                 ),
@@ -128,6 +121,7 @@ async def main() -> None:
         get_any_espn_credentials,
         fetch_and_upsert_teams,
         mark_teams_fetched,
+        get_espn_roster_league_ids,
         capture_roster_snapshot,
         fetch_and_upsert_schedule,
         mark_schedule_fetched,
@@ -145,6 +139,7 @@ async def main() -> None:
         ESPNSyncDispatcher,
         LeagueESPNSyncWorkflow,
         ESPNTeamSyncWorkflow,
+        ESPNRosterSnapshotDispatcher,
         ESPNRosterSnapshotWorkflow,
         ESPNScheduleSyncWorkflow,
         ESPNDraftSyncWorkflow,

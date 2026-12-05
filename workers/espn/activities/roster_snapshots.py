@@ -164,6 +164,23 @@ def _resolve_team_ids(cur, league_id: int, teams, members):
 
 
 @activity.defn
+def get_espn_roster_league_ids() -> list[int]:
+    """List internal IDs of registered ESPN leagues eligible for roster capture."""
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT l.id
+            FROM leagues l
+            JOIN espn_league_credentials c ON c.espn_league_id = l.external_id
+            WHERE l.platform = 'ESPN' AND l.deleted_at IS NULL
+              AND c.espn_s2 <> '' AND c.swid <> ''
+            ORDER BY l.id
+            """
+        ).fetchall()
+    return [row[0] for row in rows]
+
+
+@activity.defn
 def capture_roster_snapshot(request: RosterSnapshotRequest) -> RosterSnapshotResult:
     key = (request.league_id, request.season, request.capture_key)
     with get_connection() as conn, conn.cursor() as cur:

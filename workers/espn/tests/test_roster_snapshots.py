@@ -5,7 +5,9 @@ from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
+from temporalio import activity
 from temporalio.client import WorkflowFailureError
+from temporalio.exceptions import ApplicationError
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 
@@ -298,19 +300,21 @@ async def test_temporal_result_and_retry_classification(db_conn, pilot, unauthor
     ).fetchone() == (handle.first_execution_run_id,)
 
 
-async def test_schedule_registers_pilot_without_pinning_season(monkeypatch):
+async def test_schedule_starts_daily_dispatcher_without_league_configuration(monkeypatch):
     import worker
 
     client = SimpleNamespace(create_schedule=AsyncMock())
-    monkeypatch.setenv("ESPN_ROSTER_SNAPSHOT_LEAGUE_ID", "1")
+    monkeypatch.delenv("ESPN_ROSTER_SNAPSHOT_LEAGUE_ID", raising=False)
 
     await worker.register_roster_snapshot_schedule(client)
 
     schedule_id, schedule = client.create_schedule.call_args.args
-    assert schedule_id == "espn-roster-snapshot-1"
-    assert schedule.action.args == [worker.RosterSnapshotParams(league_id=1)]
-    assert schedule.action.args[0].season is None
+    assert schedule_id == "espn-roster-snapshots-daily"
+    assert schedule.action.workflow == "ESPNRosterSnapshotDispatcher"
+    assert schedule.action.args == []
+    assert schedule.action.task_queue == "espn-sync"
     assert schedule.spec.calendars[0].hour[0].start == 11
+    assert schedule.spec.time_zone_name == "UTC"
 
 
 @pytest.mark.parametrize(
@@ -330,3 +334,73 @@ async def test_daily_workflow_selects_the_football_season(monkeypatch, now, seas
     await roster_snapshots.ESPNRosterSnapshotWorkflow().run(roster_snapshots.RosterSnapshotParams(1))
 
     assert execute.call_args.args[1].season == season
+
+
+def test_dispatcher_discovers_registered_active_espn_leagues(db_conn, pilot):
+    from activities.roster_snapshots import get_espn_roster_league_ids
+
+    unregistered, deleted, sleeper = [f"roster-test-{uuid4()}" for _ in range(3)]
+    with db_conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO leagues (platform, external_id, deleted_at) VALUES
+                ('ESPN', %s, NULL), ('ESPN', %s, now()), ('Sleeper', %s, NULL)
+            RETURNING id
+            """,
+            (unregistered, deleted, sleeper),
+        )
+        excluded_ids = {row[0] for row in cur.fetchall()}
+        cur.execute(
+            "INSERT INTO espn_league_credentials (espn_league_id, espn_s2, swid) "
+            "VALUES (%s, 's2', 'swid'), (%s, 's2', 'swid')",
+            (deleted, sleeper),
+        )
+    db_conn.commit()
+
+    league_ids = get_espn_roster_league_ids()
+
+    assert pilot.params.league_id in league_ids
+    assert excluded_ids.isdisjoint(league_ids)
+    assert league_ids == sorted(set(league_ids))
+
+
+@pytest.mark.parametrize("failed_league", [None, 101])
+async def test_dispatcher_runs_independent_capture_workflows(failed_league):
+    from activities.roster_snapshots import RosterSnapshotRequest, RosterSnapshotResult
+    from workflows.roster_snapshots import ESPNRosterSnapshotDispatcher, ESPNRosterSnapshotWorkflow
+
+    started = {}
+
+    @activity.defn(name="get_espn_roster_league_ids")
+    async def get_leagues() -> list[int]:
+        return [101, 102]
+
+    @activity.defn(name="capture_roster_snapshot")
+    async def capture(request: RosterSnapshotRequest) -> RosterSnapshotResult:
+        started[request.league_id] = request
+        if request.league_id == failed_league:
+            raise ApplicationError("test ESPN access rejection", non_retryable=True)
+        return RosterSnapshotResult("2026-12-05T11:00:00+00:00", 2, 3)
+
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        async with Worker(
+            env.client,
+            task_queue="test-roster-dispatcher",
+            workflows=[ESPNRosterSnapshotDispatcher, ESPNRosterSnapshotWorkflow],
+            activities=[get_leagues, capture],
+        ):
+            handle = await env.client.start_workflow(
+                ESPNRosterSnapshotDispatcher.run,
+                id=f"test-roster-dispatcher-{uuid4()}",
+                task_queue="test-roster-dispatcher",
+            )
+            if failed_league is None:
+                assert await handle.result() == 2
+            else:
+                with pytest.raises(WorkflowFailureError) as failure:
+                    await handle.result()
+                assert failure.value.cause.message == "ESPN roster snapshots failed for 1 of 2 leagues: 101"
+
+    assert set(started) == {101, 102}
+    assert started[101].season == started[102].season
+    assert started[101].capture_key != started[102].capture_key
