@@ -2,7 +2,9 @@ package lineup_test
 
 import (
 	"math"
+	"math/rand"
 	"reflect"
+	"slices"
 	"testing"
 
 	"backend/internal/lineup"
@@ -154,7 +156,16 @@ func TestOptimize(t *testing.T) {
 				Players: []lineup.Player{p(1, 10.0004, "WR"), p(2, 10.0016, "WR")},
 			},
 			want:   a("WR", 2),
-			points: 10.0016, filled: 1,
+			points: 10.002, filled: 1,
+		},
+		{
+			name: "points within half a thousandth tie and report the rounded total",
+			in: lineup.Input{
+				Slots:   slots("WR"),
+				Players: []lineup.Player{p(1, 10.0001, "WR"), p(2, 10.0004, "WR")},
+			},
+			want:   a("WR", 1),
+			points: 10, filled: 1,
 		},
 		{
 			name: "retention keeps a player in their pre-trade slot",
@@ -202,20 +213,21 @@ func TestOptimize(t *testing.T) {
 		},
 	}
 	for _, c := range cases {
-		got, err := lineup.Optimize(c.in)
-		if err != nil {
-			t.Errorf("%s: unexpected error %v", c.name, err)
-			continue
-		}
-		if !reflect.DeepEqual(got.Assignments, c.want) {
-			t.Errorf("%s: expected %v, got %v", c.name, c.want, got.Assignments)
-		}
-		if math.Abs(got.Points-c.points) > 1e-9 {
-			t.Errorf("%s: expected %v points, got %v", c.name, c.points, got.Points)
-		}
-		if got.Filled != c.filled {
-			t.Errorf("%s: expected %d filled, got %d", c.name, c.filled, got.Filled)
-		}
+		t.Run(c.name, func(t *testing.T) {
+			got, err := lineup.Optimize(c.in)
+			if err != nil {
+				t.Fatalf("unexpected error %v", err)
+			}
+			if !reflect.DeepEqual(got.Assignments, c.want) {
+				t.Errorf("expected %v, got %v", c.want, got.Assignments)
+			}
+			if math.Abs(got.Points-c.points) > 1e-9 {
+				t.Errorf("expected %v points, got %v", c.points, got.Points)
+			}
+			if got.Filled != c.filled {
+				t.Errorf("expected %d filled, got %d", c.filled, got.Filled)
+			}
+		})
 	}
 }
 
@@ -229,10 +241,125 @@ func TestOptimizeRejectsInvalidPlayers(t *testing.T) {
 		{"negative ID", []lineup.Player{p(-3, 10, "QB")}},
 		{"NaN points", []lineup.Player{p(1, math.NaN(), "QB")}},
 		{"infinite points", []lineup.Player{p(1, math.Inf(1), "QB")}},
+		// 3e15 points overflows the integer weights and used to start the 5-point player.
+		{"points too large", []lineup.Player{p(1, 3e15, "QB"), p(2, 5, "QB")}},
+		{"points too negative", []lineup.Player{p(1, -3e15, "QB")}},
 	}
 	for _, c := range cases {
-		if _, err := lineup.Optimize(lineup.Input{Slots: slots("QB"), Players: c.players}); err == nil {
-			t.Errorf("%s: expected an error", c.name)
+		t.Run(c.name, func(t *testing.T) {
+			if _, err := lineup.Optimize(lineup.Input{Slots: slots("QB"), Players: c.players}); err == nil {
+				t.Error("expected an error")
+			}
+		})
+	}
+}
+
+// TestOptimizeMatchesExhaustiveSearch checks the solver and tie-breaks against
+// every possible lineup on small random rosters. Points are drawn from a few
+// values, including zero and negatives, so ties are common.
+func TestOptimizeMatchesExhaustiveSearch(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	types := []string{"QB", "RB", "WR", "FLEX", "OP"}
+	for iter := 0; iter < 500; iter++ {
+		var in lineup.Input
+		for i := 0; i < 1+r.Intn(5); i++ {
+			in.Slots = append(in.Slots, lineup.Slot(types[r.Intn(len(types))]))
+		}
+		ids := r.Perm(20)
+		for k := 0; k < r.Intn(8); k++ {
+			var eligible []string
+			for _, ty := range types {
+				if r.Intn(2) == 0 {
+					eligible = append(eligible, ty)
+				}
+			}
+			in.Players = append(in.Players, p(int64(ids[k]+1), float64(r.Intn(6)-1)/2, eligible...))
+		}
+		if r.Intn(2) == 0 {
+			for _, s := range in.Slots {
+				in.Previous = append(in.Previous, lineup.Assignment{Slot: s, PlayerID: int64(r.Intn(21))})
+			}
+		}
+		got, err := lineup.Optimize(in)
+		if err != nil {
+			t.Fatalf("roster %d: unexpected error %v", iter, err)
+		}
+		if want := exhaustive(in); !reflect.DeepEqual(got.Assignments, want) {
+			t.Fatalf("roster %d: input %+v: expected %v, got %v", iter, in, want, got.Assignments)
 		}
 	}
+}
+
+// exhaustive tries every lineup and applies Optimize's ranking directly:
+// rounded points, then filled slots, then retained slots, then IDs in slot
+// order with an empty slot last.
+func exhaustive(in lineup.Input) []lineup.Assignment {
+	type score struct{ milli, filled, retained int64 }
+	retained := func(id int64, s lineup.Slot) bool {
+		for _, prev := range in.Previous {
+			if prev.PlayerID == id && prev.Slot == s {
+				return true
+			}
+		}
+		return false
+	}
+	idsLess := func(x, y []lineup.Assignment) bool {
+		for i := range x {
+			a, b := x[i].PlayerID, y[i].PlayerID
+			if a == 0 {
+				a = math.MaxInt64
+			}
+			if b == 0 {
+				b = math.MaxInt64
+			}
+			if a != b {
+				return a < b
+			}
+		}
+		return false
+	}
+	better := func(x score, xa []lineup.Assignment, y score, ya []lineup.Assignment) bool {
+		if x.milli != y.milli {
+			return x.milli > y.milli
+		}
+		if x.filled != y.filled {
+			return x.filled > y.filled
+		}
+		if x.retained != y.retained {
+			return x.retained > y.retained
+		}
+		return idsLess(xa, ya)
+	}
+
+	var best []lineup.Assignment
+	var bestScore score
+	cur := make([]lineup.Assignment, len(in.Slots))
+	used := map[int64]bool{}
+	var walk func(i int, sc score)
+	walk = func(i int, sc score) {
+		if i == len(in.Slots) {
+			if best == nil || better(sc, cur, bestScore, best) {
+				best, bestScore = append([]lineup.Assignment(nil), cur...), sc
+			}
+			return
+		}
+		cur[i] = lineup.Assignment{Slot: in.Slots[i]}
+		walk(i+1, sc)
+		for _, pl := range in.Players {
+			if used[pl.ID] || !slices.Contains(pl.Eligible, in.Slots[i]) {
+				continue
+			}
+			next := score{sc.milli + int64(math.Round(pl.Points*1000)), sc.filled + 1, sc.retained}
+			if retained(pl.ID, in.Slots[i]) {
+				next.retained++
+			}
+			used[pl.ID] = true
+			cur[i] = lineup.Assignment{Slot: in.Slots[i], PlayerID: pl.ID}
+			walk(i+1, next)
+			used[pl.ID] = false
+		}
+		cur[i] = lineup.Assignment{Slot: in.Slots[i]}
+	}
+	walk(0, score{})
+	return best
 }

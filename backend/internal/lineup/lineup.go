@@ -9,14 +9,19 @@ import (
 	"sort"
 )
 
-// Slot is a starting slot type, e.g. "QB", "RB", "FLEX", "OP".
+// Slot is a starting slot type, e.g. "QB", "RB", "FLEX", "OP". Slots match
+// by exact, case-sensitive string equality.
 type Slot string
+
+// MaxPoints bounds a player's points, so the integer weights in Optimize
+// can't overflow. Real weekly projections are far below it.
+const MaxPoints = 1e6
 
 // Player is a candidate starter with a usable projection for the week.
 type Player struct {
 	ID       int64   // players.id
-	Eligible []Slot  // slot types this player may fill
-	Points   float64 // selected scoring total; callers leave out players with no projection
+	Eligible []Slot  // every slot type this player may fill, flex slots (FLEX, OP) included explicitly
+	Points   float64 // selected scoring total, at most MaxPoints in size; callers leave out players with no projection
 }
 
 // Assignment places one player in one slot. PlayerID 0 means the slot is empty.
@@ -29,22 +34,23 @@ type Assignment struct {
 type Input struct {
 	Slots    []Slot       // league slot order, one entry per slot (two RBs = "RB", "RB")
 	Players  []Player     // every rostered player with a usable projection this week
-	Previous []Assignment // pre-trade lineup; nil when computing the pre-trade lineup
+	Previous []Assignment // pre-trade lineup; nil when computing the pre-trade lineup. Unknown slots or players are ignored
 }
 
 // Lineup is the chosen starting lineup.
 type Lineup struct {
 	Assignments []Assignment // one per entry in Input.Slots, same order
-	Points      float64      // sum of Points over filled slots
+	Points      float64      // sum over filled slots of each player's Points rounded to thousandths
 	Filled      int
 }
 
-// Optimize returns the best legal lineup. Lineups are compared by total
-// points (rounded to thousandths), then by filled slots, then by how many
-// players keep a pre-trade slot of the same type. Remaining ties go to the
-// lineup with the smallest player IDs read in slot order, where an empty slot
-// sorts after a filled one. A player projected below zero loses to an empty
-// slot, because points rank ahead of filled slots.
+// Optimize returns the best legal lineup. Each player's points are rounded to
+// thousandths, and lineups are compared by the total of those rounded points,
+// then by filled slots, then by how many players keep a pre-trade slot of the
+// same type. Remaining ties go to the lineup with the smallest player IDs read
+// in slot order, where an empty slot sorts after a filled one. A player whose
+// points round below zero (below -0.0005) loses to an empty slot, because
+// points rank ahead of filled slots.
 func Optimize(in Input) (Lineup, error) {
 	seen := make(map[int64]bool, len(in.Players))
 	for _, pl := range in.Players {
@@ -54,7 +60,7 @@ func Optimize(in Input) (Lineup, error) {
 		if seen[pl.ID] {
 			return Lineup{}, fmt.Errorf("lineup: duplicate player ID %d", pl.ID)
 		}
-		if math.IsNaN(pl.Points) || math.IsInf(pl.Points, 0) {
+		if math.IsNaN(pl.Points) || math.IsInf(pl.Points, 0) || math.Abs(pl.Points) > MaxPoints {
 			return Lineup{}, fmt.Errorf("lineup: player %d has invalid points %v", pl.ID, pl.Points)
 		}
 		seen[pl.ID] = true
@@ -79,44 +85,54 @@ func Optimize(in Input) (Lineup, error) {
 	// together: points dominate, then the filled bonus (at most S in total),
 	// then the retention bonus (at most S in total). A pair with weight <= 0
 	// is never better than leaving the slot empty, so it is not allowed.
-	S := int64(len(in.Slots))
-	w := make([][]int64, len(in.Slots))
+	slotCount := int64(len(in.Slots))
+	milli := make([]int64, len(players))
+	weights := make([][]int64, len(in.Slots)) // weights[slot][player]; 0 means not allowed
+	for j, pl := range players {
+		milli[j] = int64(math.Round(pl.Points * 1000))
+	}
 	for i, slot := range in.Slots {
-		w[i] = make([]int64, len(players))
+		weights[i] = make([]int64, len(players))
 		for j, pl := range players {
 			if !eligible(pl, slot) {
 				continue
 			}
-			wt := int64(math.Round(pl.Points*1000))*(S+1)*(S+1) + (S + 1)
+			wt := milli[j]*(slotCount+1)*(slotCount+1) + (slotCount + 1)
 			if retained[pl.ID][slot] {
 				wt++
 			}
 			if wt > 0 {
-				w[i][j] = wt
+				weights[i][j] = wt
 			}
 		}
 	}
 
+	// The solver finds the best total weight but not which of several tied
+	// lineups to return. To get the smallest IDs in slot order, fix slots one
+	// at a time: give each slot the lowest-ID player (or else leave it empty)
+	// for which the remaining slots can still reach the best total.
 	used := make([]bool, len(players))
-	target := best(w, 0, used)
+	remaining := maxWeight(weights, 0, used)
+	var totalMilli int64
 	out := Lineup{Assignments: make([]Assignment, len(in.Slots))}
 	for i, slot := range in.Slots {
 		out.Assignments[i] = Assignment{Slot: slot}
 		for j := range players {
-			if used[j] || w[i][j] == 0 {
+			if used[j] || weights[i][j] == 0 {
 				continue
 			}
 			used[j] = true
-			if w[i][j]+best(w, i+1, used) == target {
-				target -= w[i][j]
+			if weights[i][j]+maxWeight(weights, i+1, used) == remaining {
+				remaining -= weights[i][j]
 				out.Assignments[i].PlayerID = players[j].ID
-				out.Points += players[j].Points
+				totalMilli += milli[j]
 				out.Filled++
 				break
 			}
 			used[j] = false
 		}
 	}
+	out.Points = float64(totalMilli) / 1000
 	return out, nil
 }
 
@@ -129,10 +145,10 @@ func eligible(pl Player, slot Slot) bool {
 	return false
 }
 
-// best returns the maximum total weight for slots from..end using players not
-// yet used. A zero weight means the pair is not allowed, which scores the
+// maxWeight returns the maximum total weight for slots from..end using players
+// not yet used. A zero weight means the pair is not allowed, which scores the
 // same as leaving the slot empty.
-func best(w [][]int64, from int, used []bool) int64 {
+func maxWeight(w [][]int64, from int, used []bool) int64 {
 	var cols []int
 	for j, u := range used {
 		if !u {
