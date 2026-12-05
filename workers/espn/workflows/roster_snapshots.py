@@ -42,6 +42,7 @@ class ESPNRosterSnapshotWorkflow:
                 capture_key=workflow.info().first_execution_run_id,
             ),
             start_to_close_timeout=timedelta(minutes=2),
+            schedule_to_close_timeout=timedelta(hours=1),
             retry_policy=DB_WRITE_RETRY,
         )
 
@@ -54,6 +55,7 @@ class ESPNRosterSnapshotDispatcher:
         league_ids = await workflow.execute_activity(
             get_espn_roster_league_ids,
             start_to_close_timeout=timedelta(seconds=30),
+            schedule_to_close_timeout=timedelta(minutes=30),
             retry_policy=DB_WRITE_RETRY,
         )
         run_id = workflow.info().first_execution_run_id
@@ -63,6 +65,7 @@ class ESPNRosterSnapshotDispatcher:
                     ESPNRosterSnapshotWorkflow.run,
                     RosterSnapshotParams(league_id, season),
                     id=f"espn-roster-snapshot-{league_id}-{run_id}",
+                    execution_timeout=timedelta(hours=1),
                 )
                 for league_id in league_ids
             ),

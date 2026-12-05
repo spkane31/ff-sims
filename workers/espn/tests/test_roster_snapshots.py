@@ -1,13 +1,15 @@
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
 from temporalio import activity
-from temporalio.client import WorkflowFailureError
+from temporalio.client import ScheduleAlreadyRunningError, WorkflowFailureError
 from temporalio.exceptions import ApplicationError
+from temporalio.service import RPCError, RPCStatusCode
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 
@@ -303,7 +305,12 @@ async def test_temporal_result_and_retry_classification(db_conn, pilot, unauthor
 async def test_schedule_starts_daily_dispatcher_without_league_configuration(monkeypatch):
     import worker
 
-    client = SimpleNamespace(create_schedule=AsyncMock())
+    legacy = SimpleNamespace(describe=AsyncMock(side_effect=RPCError("missing", RPCStatusCode.NOT_FOUND, b"")))
+    daily = SimpleNamespace(update=AsyncMock())
+    client = SimpleNamespace(
+        create_schedule=AsyncMock(),
+        get_schedule_handle=lambda schedule_id: legacy if schedule_id == "espn-roster-snapshot-1" else daily,
+    )
     monkeypatch.delenv("ESPN_ROSTER_SNAPSHOT_LEAGUE_ID", raising=False)
 
     await worker.register_roster_snapshot_schedule(client)
@@ -315,6 +322,9 @@ async def test_schedule_starts_daily_dispatcher_without_league_configuration(mon
     assert schedule.action.task_queue == "espn-sync"
     assert schedule.spec.calendars[0].hour[0].start == 11
     assert schedule.spec.time_zone_name == "UTC"
+    assert schedule.action.execution_timeout == timedelta(hours=2)
+    assert schedule.state.paused
+    daily.update.assert_awaited_once()
 
 
 @pytest.mark.parametrize(
@@ -404,3 +414,78 @@ async def test_dispatcher_runs_independent_capture_workflows(failed_league):
     assert set(started) == {101, 102}
     assert started[101].season == started[102].season
     assert started[101].capture_key != started[102].capture_key
+
+
+async def test_worker_polls_and_retries_when_roster_registration_is_denied(monkeypatch):
+    import worker
+
+    polling = asyncio.Event()
+    registered = asyncio.Event()
+    attempts = []
+
+    async def register(client):
+        attempts.append(polling.is_set())
+        if len(attempts) == 1:
+            raise RPCError("denied", RPCStatusCode.PERMISSION_DENIED, b"")
+        registered.set()
+        return True
+
+    async def poll():
+        polling.set()
+        await asyncio.wait_for(registered.wait(), timeout=2)
+
+    monkeypatch.setattr(worker, "create_client", AsyncMock())
+    monkeypatch.setattr(worker, "register_schedule", AsyncMock())
+    monkeypatch.setattr(worker, "register_roster_snapshot_schedule", register)
+    monkeypatch.setattr(worker, "ROSTER_SCHEDULE_RETRY_SECONDS", 0, raising=False)
+    monkeypatch.setattr(worker, "Worker", lambda *args, **kwargs: SimpleNamespace(run=poll))
+
+    await worker.main()
+
+    assert attempts == [True, True]
+
+
+async def test_legacy_roster_schedule_pauses_and_drains_before_daily_activation():
+    import worker
+
+    legacy_state = SimpleNamespace(paused=False)
+    legacy_info = SimpleNamespace(running_actions=[object()])
+    legacy = SimpleNamespace(
+        describe=AsyncMock(return_value=SimpleNamespace(
+            schedule=SimpleNamespace(state=legacy_state), info=legacy_info,
+        )),
+        pause=AsyncMock(side_effect=lambda **kwargs: setattr(legacy_state, "paused", True)),
+    )
+    daily = SimpleNamespace(update=AsyncMock())
+    client = SimpleNamespace(
+        create_schedule=AsyncMock(side_effect=ScheduleAlreadyRunningError()),
+        get_schedule_handle=lambda schedule_id: legacy if schedule_id == "espn-roster-snapshot-1" else daily,
+    )
+
+    assert await worker.register_roster_snapshot_schedule(client) is False
+    legacy.pause.assert_awaited_once()
+    daily.update.assert_not_awaited()
+
+    legacy_info.running_actions.clear()
+    assert await worker.register_roster_snapshot_schedule(client) is True
+    legacy.pause.assert_awaited_once()
+    daily.update.assert_awaited_once()
+
+
+async def test_dispatcher_bounds_discovery_and_each_child_execution(monkeypatch):
+    from workflows import roster_snapshots
+
+    discovery = AsyncMock(return_value=[101, 102])
+    capture = AsyncMock()
+    monkeypatch.setattr(roster_snapshots.workflow, "execute_activity", discovery)
+    monkeypatch.setattr(roster_snapshots.workflow, "execute_child_workflow", capture)
+    monkeypatch.setattr(roster_snapshots.workflow, "now", lambda: datetime(2026, 12, 5, tzinfo=UTC))
+    monkeypatch.setattr(
+        roster_snapshots.workflow, "info", lambda: SimpleNamespace(first_execution_run_id="dispatch-run"),
+    )
+
+    assert await roster_snapshots.ESPNRosterSnapshotDispatcher().run() == 2
+    assert discovery.await_args.kwargs["schedule_to_close_timeout"] == timedelta(minutes=30)
+    assert [call.kwargs["execution_timeout"] for call in capture.await_args_list] == [
+        timedelta(hours=1), timedelta(hours=1),
+    ]

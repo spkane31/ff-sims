@@ -21,6 +21,7 @@ Database:
 import asyncio
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 
 from dotenv import load_dotenv
 from temporalio.client import (
@@ -31,7 +32,11 @@ from temporalio.client import (
     ScheduleCalendarSpec,
     ScheduleRange,
     ScheduleSpec,
+    ScheduleState,
+    ScheduleUpdate,
+    ScheduleUpdateInput,
 )
+from temporalio.service import RPCError, RPCStatusCode
 from temporalio.worker import Worker
 
 from activities.credentials import get_any_espn_credentials, get_espn_credentials, get_espn_leagues
@@ -59,6 +64,11 @@ logger = logging.getLogger(__name__)
 
 TASK_QUEUE = "espn-sync"
 SCHEDULE_ID = "espn-sync-schedule"
+ROSTER_SCHEDULE_ID = "espn-roster-snapshots-daily"
+LEGACY_ROSTER_SCHEDULE_ID = "espn-roster-snapshot-1"
+ROSTER_SCHEDULE_RETRY_SECONDS = 60
+_ROSTER_RPC_TIMEOUT = timedelta(seconds=15)
+_ROSTER_CUTOVER_PENDING = "Waiting for legacy ESPN roster schedule cutover"
 
 
 async def register_schedule(client: Client) -> None:
@@ -88,32 +98,74 @@ async def register_schedule(client: Client) -> None:
         logger.info("Schedule %s already exists, skipping: %s", SCHEDULE_ID, exc)
 
 
-async def register_roster_snapshot_schedule(client: Client) -> None:
-    schedule_id = "espn-roster-snapshots-daily"
+def _activate_roster_schedule(update_input: ScheduleUpdateInput) -> ScheduleUpdate | None:
+    schedule = update_input.description.schedule
+    # Only clear the pause created by the cutover. Respect an operator pause.
+    if not schedule.state.paused or schedule.state.note != _ROSTER_CUTOVER_PENDING:
+        return None
+    schedule.state.paused = False
+    schedule.state.note = "ESPN roster schedule cutover complete"
+    return ScheduleUpdate(schedule)
+
+
+async def register_roster_snapshot_schedule(client: Client) -> bool:
     try:
         await client.create_schedule(
-            schedule_id,
+            ROSTER_SCHEDULE_ID,
             Schedule(
                 action=ScheduleActionStartWorkflow(
                     ESPNRosterSnapshotDispatcher.run,
-                    id=schedule_id,
+                    id=ROSTER_SCHEDULE_ID,
                     task_queue=TASK_QUEUE,
+                    execution_timeout=timedelta(hours=2),
                 ),
                 spec=ScheduleSpec(
                     calendars=[ScheduleCalendarSpec(hour=[ScheduleRange(11)])],
                     time_zone_name="UTC",
                 ),
+                state=ScheduleState(paused=True, note=_ROSTER_CUTOVER_PENDING),
             ),
+            rpc_timeout=_ROSTER_RPC_TIMEOUT,
         )
     except ScheduleAlreadyRunningError:
-        return
-    logger.info("Registered schedule %s", schedule_id)
+        pass
+
+    legacy = client.get_schedule_handle(LEGACY_ROSTER_SCHEDULE_ID)
+    try:
+        previous = await legacy.describe(rpc_timeout=_ROSTER_RPC_TIMEOUT)
+    except RPCError as exc:
+        if exc.status != RPCStatusCode.NOT_FOUND:
+            raise
+    else:
+        if not previous.schedule.state.paused:
+            await legacy.pause(
+                note=f"Replaced by {ROSTER_SCHEDULE_ID}",
+                rpc_timeout=_ROSTER_RPC_TIMEOUT,
+            )
+            logger.info("Paused legacy roster schedule %s", LEGACY_ROSTER_SCHEDULE_ID)
+            previous = await legacy.describe(rpc_timeout=_ROSTER_RPC_TIMEOUT)
+        if previous.info.running_actions:
+            return False
+
+    daily = client.get_schedule_handle(ROSTER_SCHEDULE_ID)
+    await daily.update(_activate_roster_schedule, rpc_timeout=_ROSTER_RPC_TIMEOUT)
+    logger.info("Roster schedule registration complete for %s", ROSTER_SCHEDULE_ID)
+    return True
+
+
+async def _retry_roster_schedule_registration(client: Client) -> None:
+    while True:
+        try:
+            if await register_roster_snapshot_schedule(client):
+                return
+            logger.info("Waiting for the legacy ESPN roster capture to finish")
+        except Exception:
+            logger.exception("ESPN roster schedule registration failed; will retry")
+        await asyncio.sleep(ROSTER_SCHEDULE_RETRY_SECONDS)
 
 
 async def main() -> None:
     client = await create_client()
-    await register_schedule(client)
-    await register_roster_snapshot_schedule(client)
 
     all_activities = [
         get_espn_leagues,
@@ -157,7 +209,16 @@ async def main() -> None:
             activity_executor=executor,
         )
         logger.info("ESPN Temporal worker started on task queue '%s'", TASK_QUEUE)
-        await worker.run()
+        registrations = [
+            asyncio.create_task(register_schedule(client)),
+            asyncio.create_task(_retry_roster_schedule_registration(client)),
+        ]
+        try:
+            await worker.run()
+        finally:
+            for registration in registrations:
+                registration.cancel()
+            await asyncio.gather(*registrations, return_exceptions=True)
 
 
 if __name__ == "__main__":
