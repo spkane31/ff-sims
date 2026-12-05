@@ -113,6 +113,7 @@ dependencies = [
     { name = "espn-api" },
     { name = "psycopg", extra = ["binary"] },
     { name = "python-dotenv" },
+    { name = "requests" },
     { name = "temporalio" },
 ]
 
@@ -127,6 +128,7 @@ requires-dist = [
     { name = "espn-api", specifier = ">=0.33.0" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.1.0" },
     { name = "python-dotenv", specifier = ">=1.0.0" },
+    { name = "requests", specifier = ">=2.32.0" },
     { name = "temporalio", specifier = ">=1.9.0" },
 ]
 
