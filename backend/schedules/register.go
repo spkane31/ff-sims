@@ -97,8 +97,9 @@ func Register(ctx context.Context, c client.Client, archiveEnabled bool) error {
 		return err
 	}
 
-	// Every five minutes: captures windows that are due. Kickoffs fall on
-	// five-minute marks, so the first due run is 60 minutes before kickoff.
+	// Every 30 minutes: captures windows that are due. Each window is due for
+	// the hour before kickoff, so it gets two attempts, the first between 60
+	// and 31 minutes before kickoff.
 	// Overlap is allowed so a run stranded on a retired build cannot block the
 	// next one, and the short catchup window drops stale runs after an outage.
 	if err := upsert(ctx, c, client.ScheduleOptions{
@@ -107,7 +108,7 @@ func Register(ctx context.Context, c client.Client, archiveEnabled bool) error {
 			Calendars: []client.ScheduleCalendarSpec{
 				{
 					Hour:   []client.ScheduleRange{{Start: 0, End: 23}},
-					Minute: []client.ScheduleRange{{Start: 0, End: 59, Step: 5}},
+					Minute: []client.ScheduleRange{{Start: 0, End: 59, Step: 30}},
 				},
 			},
 		},
