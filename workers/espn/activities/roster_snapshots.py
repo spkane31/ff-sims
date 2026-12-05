@@ -60,6 +60,7 @@ def _fetch_roster_data(external_id: str, season: int, espn_s2: str, swid: str):
     if response.status_code in (401, 403, 404):
         raise ApplicationError(
             f"ESPN roster request was rejected (HTTP {response.status_code})",
+            type=f"ESPNHTTP{response.status_code}",
             non_retryable=True,
         )
     response.raise_for_status()
@@ -161,6 +162,23 @@ def _resolve_team_ids(cur, league_id: int, teams, members):
             raise ValueError(f"ESPN team {espn_team_id} is archived in API league {league_id}")
         team_ids[espn_team_id] = row[0]
     return team_ids
+
+
+@activity.defn
+def get_espn_roster_league_ids() -> list[int]:
+    """List internal IDs of registered ESPN leagues eligible for roster capture."""
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT l.id
+            FROM leagues l
+            JOIN espn_league_credentials c ON c.espn_league_id = l.external_id
+            WHERE l.platform = 'ESPN' AND l.deleted_at IS NULL
+              AND c.espn_s2 <> '' AND c.swid <> ''
+            ORDER BY l.id
+            """
+        ).fetchall()
+    return [row[0] for row in rows]
 
 
 @activity.defn

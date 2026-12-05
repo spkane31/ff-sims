@@ -1,11 +1,16 @@
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from contextlib import nullcontext
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
-from temporalio.client import WorkflowFailureError
+from temporalio import activity
+from temporalio.client import ScheduleAlreadyRunningError, WorkflowFailureError
+from temporalio.exceptions import ApplicationError
+from temporalio.service import RPCError, RPCStatusCode
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 
@@ -286,6 +291,7 @@ async def test_temporal_result_and_retry_classification(db_conn, pilot, unauthor
                     with pytest.raises(WorkflowFailureError) as failure:
                         await handle.result()
                     assert failure.value.cause.cause.non_retryable
+                    assert failure.value.cause.cause.type == "ESPNHTTP401"
                     assert pilot.get_league.call_count == 1
                     return
                 result = await handle.result()
@@ -298,19 +304,29 @@ async def test_temporal_result_and_retry_classification(db_conn, pilot, unauthor
     ).fetchone() == (handle.first_execution_run_id,)
 
 
-async def test_schedule_registers_pilot_without_pinning_season(monkeypatch):
+async def test_schedule_starts_daily_dispatcher_without_league_configuration(monkeypatch):
     import worker
 
-    client = SimpleNamespace(create_schedule=AsyncMock())
-    monkeypatch.setenv("ESPN_ROSTER_SNAPSHOT_LEAGUE_ID", "1")
+    legacy = SimpleNamespace(describe=AsyncMock(side_effect=RPCError("missing", RPCStatusCode.NOT_FOUND, b"")))
+    daily = SimpleNamespace(update=AsyncMock())
+    client = SimpleNamespace(
+        create_schedule=AsyncMock(),
+        get_schedule_handle=lambda schedule_id: legacy if schedule_id == "espn-roster-snapshot-1" else daily,
+    )
+    monkeypatch.delenv("ESPN_ROSTER_SNAPSHOT_LEAGUE_ID", raising=False)
 
     await worker.register_roster_snapshot_schedule(client)
 
     schedule_id, schedule = client.create_schedule.call_args.args
-    assert schedule_id == "espn-roster-snapshot-1"
-    assert schedule.action.args == [worker.RosterSnapshotParams(league_id=1)]
-    assert schedule.action.args[0].season is None
+    assert schedule_id == "espn-roster-snapshots-daily"
+    assert schedule.action.workflow == "ESPNRosterSnapshotDispatcher"
+    assert schedule.action.args == []
+    assert schedule.action.task_queue == "espn-sync"
     assert schedule.spec.calendars[0].hour[0].start == 11
+    assert schedule.spec.time_zone_name == "UTC"
+    assert schedule.action.execution_timeout == timedelta(hours=2)
+    assert schedule.state.paused
+    daily.update.assert_awaited_once()
 
 
 @pytest.mark.parametrize(
@@ -330,3 +346,200 @@ async def test_daily_workflow_selects_the_football_season(monkeypatch, now, seas
     await roster_snapshots.ESPNRosterSnapshotWorkflow().run(roster_snapshots.RosterSnapshotParams(1))
 
     assert execute.call_args.args[1].season == season
+
+
+def test_dispatcher_discovers_registered_active_espn_leagues(db_conn, monkeypatch):
+    from activities import roster_snapshots
+
+    registered, unregistered, deleted, sleeper, empty_s2, empty_swid = [
+        f"roster-test-{uuid4()}" for _ in range(6)
+    ]
+    with db_conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO leagues (platform, external_id, deleted_at) VALUES
+                ('ESPN', %s, NULL), ('ESPN', %s, NULL), ('ESPN', %s, now()),
+                ('Sleeper', %s, NULL), ('ESPN', %s, NULL), ('ESPN', %s, NULL)
+            RETURNING id
+            """,
+            (registered, unregistered, deleted, sleeper, empty_s2, empty_swid),
+        )
+        included_id, *excluded_ids = [row[0] for row in cur.fetchall()]
+        cur.executemany(
+            "INSERT INTO espn_league_credentials (espn_league_id, espn_s2, swid) VALUES (%s, %s, %s)",
+            [
+                (registered, "s2", "swid"), (deleted, "s2", "swid"), (sleeper, "s2", "swid"),
+                (empty_s2, "", "swid"), (empty_swid, "s2", ""),
+            ],
+        )
+    # Use the fixture transaction so the discovery rows roll back after this test.
+    monkeypatch.setattr(roster_snapshots, "get_connection", lambda: nullcontext(db_conn))
+
+    league_ids = roster_snapshots.get_espn_roster_league_ids()
+
+    assert included_id in league_ids
+    assert set(excluded_ids).isdisjoint(league_ids)
+    assert league_ids == sorted(set(league_ids))
+
+
+@pytest.mark.parametrize("failed_league", [None, 101])
+async def test_dispatcher_runs_independent_capture_workflows(failed_league):
+    from activities.roster_snapshots import RosterSnapshotRequest, RosterSnapshotResult
+    from workflows.roster_snapshots import ESPNRosterSnapshotDispatcher, ESPNRosterSnapshotWorkflow
+
+    started = {}
+
+    @activity.defn(name="get_espn_roster_league_ids")
+    async def get_leagues() -> list[int]:
+        return [101, 102]
+
+    @activity.defn(name="capture_roster_snapshot")
+    async def capture(request: RosterSnapshotRequest) -> RosterSnapshotResult:
+        started[request.league_id] = request
+        if request.league_id == failed_league:
+            raise ApplicationError("test ESPN access rejection", type="ESPNHTTP401", non_retryable=True)
+        return RosterSnapshotResult("2026-12-05T11:00:00+00:00", 2, 3)
+
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        async with Worker(
+            env.client,
+            task_queue="test-roster-dispatcher",
+            workflows=[ESPNRosterSnapshotDispatcher, ESPNRosterSnapshotWorkflow],
+            activities=[get_leagues, capture],
+        ):
+            handle = await env.client.start_workflow(
+                ESPNRosterSnapshotDispatcher.run,
+                id=f"test-roster-dispatcher-{uuid4()}",
+                task_queue="test-roster-dispatcher",
+            )
+            if failed_league is None:
+                assert await handle.result() == 2
+            else:
+                with pytest.raises(WorkflowFailureError) as failure:
+                    await handle.result()
+                assert failure.value.cause.message == "ESPN roster snapshots failed for 1 of 2 leagues: 101 (ESPNHTTP401)"
+
+    assert set(started) == {101, 102}
+    assert started[101].season == started[102].season
+    assert started[101].capture_key != started[102].capture_key
+
+
+async def test_worker_polls_and_retries_when_roster_registration_is_denied(monkeypatch):
+    import worker
+
+    polling = asyncio.Event()
+    registered = asyncio.Event()
+    attempts = []
+
+    async def register(client):
+        attempts.append(polling.is_set())
+        if len(attempts) == 1:
+            raise RPCError("denied", RPCStatusCode.PERMISSION_DENIED, b"")
+        registered.set()
+        return True
+
+    async def poll():
+        polling.set()
+        await asyncio.wait_for(registered.wait(), timeout=2)
+
+    monkeypatch.setattr(worker, "create_client", AsyncMock())
+    monkeypatch.setattr(worker, "register_schedule", AsyncMock())
+    monkeypatch.setattr(worker, "register_roster_snapshot_schedule", register)
+    monkeypatch.setattr(worker, "ROSTER_SCHEDULE_RETRY_SECONDS", 0, raising=False)
+    monkeypatch.setattr(worker, "Worker", lambda *args, **kwargs: SimpleNamespace(run=poll))
+
+    await worker.main()
+
+    assert attempts == [True, True]
+
+
+async def test_legacy_roster_schedule_pauses_and_drains_before_daily_activation():
+    import worker
+
+    legacy_state = SimpleNamespace(paused=False)
+    legacy_info = SimpleNamespace(running_actions=[object()])
+    legacy = SimpleNamespace(
+        describe=AsyncMock(return_value=SimpleNamespace(
+            schedule=SimpleNamespace(state=legacy_state), info=legacy_info,
+        )),
+        pause=AsyncMock(side_effect=lambda **kwargs: setattr(legacy_state, "paused", True)),
+    )
+    daily = SimpleNamespace(update=AsyncMock())
+    client = SimpleNamespace(
+        create_schedule=AsyncMock(side_effect=ScheduleAlreadyRunningError()),
+        get_schedule_handle=lambda schedule_id: legacy if schedule_id == "espn-roster-snapshot-1" else daily,
+    )
+
+    assert await worker.register_roster_snapshot_schedule(client) is False
+    legacy.pause.assert_awaited_once()
+    daily.update.assert_not_awaited()
+
+    legacy_info.running_actions.clear()
+    assert await worker.register_roster_snapshot_schedule(client) is True
+    legacy.pause.assert_awaited_once()
+    daily.update.assert_awaited_once()
+
+
+async def test_dispatcher_bounds_discovery_and_each_child_execution(monkeypatch):
+    from workflows import roster_snapshots
+
+    discovery = AsyncMock(return_value=[101, 102])
+    capture = AsyncMock()
+    monkeypatch.setattr(roster_snapshots.workflow, "execute_activity", discovery)
+    monkeypatch.setattr(roster_snapshots.workflow, "execute_child_workflow", capture)
+    monkeypatch.setattr(roster_snapshots.workflow, "now", lambda: datetime(2026, 12, 5, tzinfo=UTC))
+    monkeypatch.setattr(
+        roster_snapshots.workflow, "info", lambda: SimpleNamespace(first_execution_run_id="dispatch-run"),
+    )
+
+    assert await roster_snapshots.ESPNRosterSnapshotDispatcher().run() == 2
+    assert discovery.await_args.kwargs["schedule_to_close_timeout"] == timedelta(minutes=30)
+    assert [call.kwargs["execution_timeout"] for call in capture.await_args_list] == [
+        timedelta(hours=1), timedelta(hours=1),
+    ]
+
+
+async def test_dispatcher_caps_concurrency_without_skipping_leagues(monkeypatch):
+    from workflows import roster_snapshots
+
+    league_ids = [101, 102, 103, 104, 105]
+    started = []
+    in_flight = 0
+    peak = 0
+
+    async def capture(workflow_run, params, **kwargs):
+        nonlocal in_flight, peak
+        started.append(params.league_id)
+        in_flight += 1
+        peak = max(peak, in_flight)
+        await asyncio.sleep(0)
+        in_flight -= 1
+
+    monkeypatch.setattr(roster_snapshots.workflow, "execute_activity", AsyncMock(return_value=league_ids))
+    monkeypatch.setattr(roster_snapshots.workflow, "execute_child_workflow", capture)
+    monkeypatch.setattr(roster_snapshots.workflow, "now", lambda: datetime(2026, 12, 5, tzinfo=UTC))
+    monkeypatch.setattr(
+        roster_snapshots.workflow, "info", lambda: SimpleNamespace(first_execution_run_id="dispatch-run"),
+    )
+
+    assert await roster_snapshots.ESPNRosterSnapshotDispatcher().run() == len(league_ids)
+    assert started == league_ids
+    assert peak == 2
+
+
+async def test_empty_league_discovery_warns_without_launching_captures(monkeypatch):
+    from workflows import roster_snapshots
+
+    logger = Mock()
+    capture = AsyncMock()
+    monkeypatch.setattr(roster_snapshots.workflow, "logger", logger)
+    monkeypatch.setattr(roster_snapshots.workflow, "execute_activity", AsyncMock(return_value=[]))
+    monkeypatch.setattr(roster_snapshots.workflow, "execute_child_workflow", capture)
+    monkeypatch.setattr(roster_snapshots.workflow, "now", lambda: datetime(2026, 12, 5, tzinfo=UTC))
+    monkeypatch.setattr(
+        roster_snapshots.workflow, "info", lambda: SimpleNamespace(first_execution_run_id="dispatch-run"),
+    )
+
+    assert await roster_snapshots.ESPNRosterSnapshotDispatcher().run() == 0
+    logger.warning.assert_called_once_with("No eligible ESPN leagues for daily roster snapshots")
+    capture.assert_not_awaited()
