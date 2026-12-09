@@ -1,6 +1,7 @@
 import logging
 from dataclasses import dataclass
 
+from psycopg.types.json import Jsonb
 from temporalio import activity
 
 from db import get_connection, resolve_league_id
@@ -8,6 +9,10 @@ from db import get_connection, resolve_league_id
 logger = logging.getLogger(__name__)
 
 NUM_SIMULATIONS = 10_000
+
+# League schedule model: at most this many games against one opponent, never
+# the same opponent in consecutive weeks, and one game per team per week.
+MAX_GAMES_VS_TEAM = 2
 
 
 @dataclass
@@ -70,6 +75,115 @@ def _run_monte_carlo(
                         totals[t2] += 1
 
     return totals
+
+
+def _pair_week(team_ids, games_played, last_opponent, rng, max_attempts=100):
+    """Randomly pair every team for one week under the schedule model, or None."""
+    for _ in range(max_attempts):
+        available = team_ids[:]
+        rng.shuffle(available)
+        pairs = []
+        while len(available) >= 2:
+            home = available.pop(0)
+            for i, away in enumerate(available):
+                key = (home, away) if home < away else (away, home)
+                if games_played.get(key, 0) < MAX_GAMES_VS_TEAM and last_opponent.get(home) != away:
+                    pairs.append((home, available.pop(i)))
+                    break
+            else:
+                break  # no valid opponent for home; reshuffle
+        if not available:
+            return pairs
+    return None
+
+
+def _draw_schedule(team_ids, num_weeks, rng, max_attempts=50):
+    """
+    Draw one season of weekly pairings. Pairing is greedy week by week, so the
+    whole season restarts when an early week corners a later one.
+    """
+    for _ in range(max_attempts):
+        games_played: dict[tuple[int, int], int] = {}
+        last_opponent: dict[int, int] = {}
+        schedule = []
+        for _ in range(num_weeks):
+            pairs = _pair_week(team_ids, games_played, last_opponent, rng)
+            if pairs is None:
+                break
+            for home, away in pairs:
+                key = (home, away) if home < away else (away, home)
+                games_played[key] = games_played.get(key, 0) + 1
+                last_opponent[home] = away
+                last_opponent[away] = home
+            schedule.append(pairs)
+        else:
+            return schedule
+    raise RuntimeError(f"cannot schedule {len(team_ids)} teams over {num_weeks} weeks")
+
+
+def _simulate_season_outcomes(
+    team_scores: dict[int, dict[int, float]],
+    weeks: list[int],
+    num_sims: int = NUM_SIMULATIONS,
+    rng=None,
+) -> dict[int, dict[int, tuple[list[float], list[float]]]]:
+    """
+    Replay the real weekly scores against num_sims random full-season
+    schedules drawn from the league schedule model, and read the standings
+    after every week. Teams rank by wins, then points scored (which does not
+    depend on the schedule), then team ID.
+
+    Returns {week: {team_id: (win_distribution, place_distribution)}} where
+    win_distribution[w] is P(w wins through that week) and
+    place_distribution[p] is P(place p + 1). Empty for an odd team count.
+    """
+    if rng is None:
+        import random  # lazy import: see _run_monte_carlo
+        rng = random.Random()
+
+    team_ids = sorted(team_scores)
+    if not team_ids or not weeks or len(team_ids) % 2 != 0:
+        return {}
+
+    num_teams = len(team_ids)
+    cumulative_points = []
+    running = {t: 0.0 for t in team_ids}
+    for week in weeks:
+        for t in team_ids:
+            running[t] += team_scores[t].get(week, 0.0)
+        cumulative_points.append(dict(running))
+
+    win_counts = [{t: [0] * (i + 2) for t in team_ids} for i in range(len(weeks))]
+    place_counts = [{t: [0] * num_teams for t in team_ids} for _ in weeks]
+
+    for _ in range(num_sims):
+        wins = {t: 0 for t in team_ids}
+        for i, pairs in enumerate(_draw_schedule(team_ids, len(weeks), rng)):
+            week = weeks[i]
+            for t1, t2 in pairs:
+                s1 = team_scores[t1].get(week)
+                s2 = team_scores[t2].get(week)
+                if s1 is not None and s2 is not None:
+                    if s1 > s2:
+                        wins[t1] += 1
+                    elif s2 > s1:
+                        wins[t2] += 1
+            points = cumulative_points[i]
+            order = sorted(team_ids, key=lambda t: (-wins[t], -points[t], t))
+            for place, t in enumerate(order):
+                win_counts[i][t][wins[t]] += 1
+                place_counts[i][t][place] += 1
+
+    return {
+        week: {
+            t: (
+                [c / num_sims for c in win_counts[i][t]],
+                [c / num_sims for c in place_counts[i][t]],
+            )
+            for t in team_ids
+        }
+        for i, week in enumerate(weeks)
+    }
 
 
 def _calculate_actual_stats(
@@ -184,6 +298,8 @@ def _upsert_weekly_expected_wins(
     team_score: float,
     opp_score: float,
     opponent_id: int,
+    win_distribution: list[float] | None = None,
+    place_distribution: list[float] | None = None,
 ) -> None:
     with conn.cursor() as cur:
         cur.execute(
@@ -195,6 +311,7 @@ def _upsert_weekly_expected_wins(
                 actual_wins, actual_losses, weekly_actual_win,
                 strength_of_schedule, weekly_win_probability,
                 team_score, opponent_score, opponent_team_id, point_differential,
+                win_distribution, place_distribution,
                 created_at, updated_at
             ) VALUES (
                 %s,%s,%s,%s,
@@ -203,6 +320,7 @@ def _upsert_weekly_expected_wins(
                 %s,%s,%s,
                 %s,%s,
                 %s,%s,%s,%s,
+                %s,%s,
                 NOW(),NOW()
             )
             ON CONFLICT (team_id, week, year) DO UPDATE SET
@@ -219,6 +337,8 @@ def _upsert_weekly_expected_wins(
                 opponent_score           = EXCLUDED.opponent_score,
                 opponent_team_id         = EXCLUDED.opponent_team_id,
                 point_differential       = EXCLUDED.point_differential,
+                win_distribution         = EXCLUDED.win_distribution,
+                place_distribution       = EXCLUDED.place_distribution,
                 updated_at               = NOW()
             """,
             (
@@ -228,6 +348,8 @@ def _upsert_weekly_expected_wins(
                 cumulative_actual_wins, cumulative_actual_losses, weekly_win,
                 sos, weekly_ew,
                 team_score, opp_score, opponent_id, team_score - opp_score,
+                Jsonb(win_distribution) if win_distribution is not None else None,
+                Jsonb(place_distribution) if place_distribution is not None else None,
             ),
         )
 
@@ -258,6 +380,7 @@ def _process_week(
     league_id: int,
     year: int,
     week: int,
+    season_outcomes: dict[int, tuple[list[float], list[float]]] | None = None,
 ) -> None:
     """Compute and upsert weekly_expected_wins for all teams in a given week."""
     week_matchups = [
@@ -294,6 +417,7 @@ def _process_week(
 
             weekly_win = team_score > opp_score
             weekly_ew = weekly_ew_map.get(team_id, 0.0)
+            win_dist, place_dist = (season_outcomes or {}).get(team_id, (None, None))
             sos = sos_map.get(team_id, 0.0)
 
             prev_ew, prev_el, prev_wins, prev_losses = _get_prev_week_cumulative(
@@ -316,6 +440,8 @@ def _process_week(
                 team_score=team_score,
                 opp_score=opp_score,
                 opponent_id=opponent_id,
+                win_distribution=win_dist,
+                place_distribution=place_dist,
             )
 
 
@@ -503,10 +629,23 @@ def calculate_and_store_expected_wins(params: ExpectedWinsParams) -> None:
             params.espn_league_id, params.year, last_completed_week,
         )
 
+        activity.heartbeat(f"year={params.year} season simulation")
+        team_scores, weeks = _extract_team_weekly_scores(matchups)
+        try:
+            season_outcomes = _simulate_season_outcomes(team_scores, weeks)
+        except RuntimeError:
+            # Expected wins still get stored; only the distributions are skipped.
+            logger.exception(
+                "Season simulation failed: league=%s year=%d", params.espn_league_id, params.year
+            )
+            season_outcomes = {}
+
         for week in range(1, last_completed_week + 1):
             activity.heartbeat(f"year={params.year} week={week}")
             logger.info("  week %d/%d", week, last_completed_week)
-            _process_week(conn, matchups, league_id, params.year, week)
+            _process_week(
+                conn, matchups, league_id, params.year, week, season_outcomes.get(week)
+            )
 
         _finalize_season(conn, matchups, league_id, params.year, last_completed_week)
         conn.commit()

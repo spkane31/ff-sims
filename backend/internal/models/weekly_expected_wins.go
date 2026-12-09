@@ -56,19 +56,6 @@ func (w *WeeklyExpectedWins) WinLuck() float64 {
 	return float64(w.ActualWins) - w.ExpectedWins
 }
 
-// GetWeeklyExpectedWins returns weekly expected wins for a specific team, year, and week
-func GetWeeklyExpectedWins(db *gorm.DB, teamID uint, year uint, week uint) (*WeeklyExpectedWins, error) {
-	var weeklyExpectedWins WeeklyExpectedWins
-	err := db.Where("team_id = ? AND year = ? AND week = ?", teamID, year, week).
-		Preload("Team").
-		Preload("OpponentTeam").
-		First(&weeklyExpectedWins).Error
-	if err != nil {
-		return nil, err
-	}
-	return &weeklyExpectedWins, nil
-}
-
 // GetWeeklyExpectedWinsData returns all weekly expected wins for a league, year, and specific week
 func GetWeeklyExpectedWinsData(db *gorm.DB, leagueID uint, year uint, week uint) ([]WeeklyExpectedWins, error) {
 	var results []WeeklyExpectedWins
@@ -101,56 +88,3 @@ func GetTeamWeeklyProgression(db *gorm.DB, teamID uint, year uint) ([]WeeklyExpe
 		Find(&results).Error
 	return results, err
 }
-
-// SaveWeeklyExpectedWins saves or updates a weekly expected wins record (idempotent)
-func SaveWeeklyExpectedWins(db *gorm.DB, weeklyRecord *WeeklyExpectedWins) error {
-	// First, try to find an existing record
-	var existingRecord WeeklyExpectedWins
-	err := db.Where("team_id = ? AND year = ? AND week = ?",
-		weeklyRecord.TeamID, weeklyRecord.Year, weeklyRecord.Week).
-		First(&existingRecord).Error
-
-	if err != nil && err != gorm.ErrRecordNotFound {
-		return err
-	}
-
-	if err == gorm.ErrRecordNotFound {
-		// Create new record
-		return db.Create(weeklyRecord).Error
-	} else {
-		// Update existing record - preserve the ID and timestamps
-		weeklyRecord.ID = existingRecord.ID
-		weeklyRecord.CreatedAt = existingRecord.CreatedAt
-		return db.Save(weeklyRecord).Error
-	}
-}
-
-
-// GetLastCompletedWeek returns the most recent week with completed games for a league
-func GetLastCompletedWeek(db *gorm.DB, leagueID uint, year uint) (uint, error) {
-	var maxWeek *uint
-	err := db.Model(&Matchup{}).
-		Where("league_id = ? AND year = ? AND completed = true AND game_type = 'NONE'", leagueID, year).
-		Select("MAX(week)").
-		Scan(&maxWeek).Error
-
-	if err != nil {
-		return 0, err
-	}
-
-	if maxWeek == nil {
-		return 0, nil // No completed weeks found
-	}
-
-	return *maxWeek, nil
-}
-
-// IsWeekProcessed checks if weekly expected wins have been calculated for a specific week
-func IsWeekProcessed(db *gorm.DB, leagueID uint, year uint, week uint) (bool, error) {
-	var count int64
-	err := db.Model(&WeeklyExpectedWins{}).
-		Where("league_id = ? AND year = ? AND week = ?", leagueID, year, week).
-		Count(&count).Error
-	return count > 0, err
-}
-

@@ -4,7 +4,6 @@ import (
 	"backend/internal/database"
 	"backend/internal/logging"
 	"backend/internal/models"
-	"backend/internal/simulation"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -642,12 +641,9 @@ func processTransactions(filePath string, leagueID uint) error {
 	return nil
 }
 
+// Upload processes the ETL data files in directory for leagueID. Expected wins
+// are computed by the ESPN Temporal worker (workers/espn), not here.
 func Upload(directory string, leagueID uint) error {
-	return UploadWithOptions(directory, leagueID, true)
-}
-
-// UploadWithOptions processes ETL with options for expected wins calculation
-func UploadWithOptions(directory string, leagueID uint, calculateExpectedWins bool) error {
 	if directory == "" {
 		return fmt.Errorf("data directory cannot be empty")
 	}
@@ -732,96 +728,6 @@ func UploadWithOptions(directory string, leagueID uint, calculateExpectedWins bo
 		if processErr != nil {
 			return fmt.Errorf("error processing file %s: %w", filePath, processErr)
 		}
-	}
-
-	// After all data is processed, calculate expected wins for all years.
-	// processExpectedWinsAllYearsWithRecalc queries distinct years from matchups,
-	// processes every week via upserts, and finalizes the season aggregate — so it
-	// is correct for both a first-time historical load and an incremental weekly update.
-	if calculateExpectedWins {
-		logging.Infof("Processing expected wins calculations after ETL update")
-		if err := processExpectedWinsAllYearsWithRecalc(leagueID); err != nil {
-			logging.Warnf("Failed to process expected wins after ETL: %v", err)
-		}
-	} else {
-		logging.Infof("Skipping expected wins calculations (disabled by flag)")
-	}
-
-	return nil
-}
-
-
-// ProcessExpectedWinsWithYear runs only the expected wins calculation without ETL.
-// The database must already be initialised (resolveLeagueID in main.go does this).
-func ProcessExpectedWinsWithYear(leagueID uint, year uint) error {
-	if year > 0 {
-		logging.Infof("Processing expected wins calculations for year %d", year)
-		return processExpectedWinsForYearWithRecalc(leagueID, year)
-	}
-	logging.Infof("Processing expected wins calculations for all years")
-	return processExpectedWinsAllYearsWithRecalc(leagueID)
-}
-
-func processExpectedWinsForYearWithRecalc(leagueID, year uint) error {
-	db := database.DB
-
-	lastCompletedWeek, err := models.GetLastCompletedWeek(db, leagueID, year)
-	if err != nil || lastCompletedWeek == 0 {
-		logging.Infof("No completed weeks found for year %d", year)
-		return nil
-	}
-
-	logging.Infof("Processing/updating expected wins for year %d through week %d", year, lastCompletedWeek)
-
-	// Upserts will handle existing data, so this is safe to rerun.
-	for week := uint(1); week <= lastCompletedWeek; week++ {
-		logging.Infof("Processing expected wins for year %d, week %d", year, week)
-		err = simulation.ProcessWeeklyExpectedWins(leagueID, year, week)
-		if err != nil {
-			return fmt.Errorf("failed to process weekly expected wins for year %d, week %d: %w", year, week, err)
-		}
-		logging.Infof("Successfully processed expected wins for year %d, week %d", year, week)
-	}
-
-	// Always finalize season expected wins to show current season stats
-	logging.Infof("Finalizing season expected wins for year %d", year)
-	err = simulation.FinalizeSeasonExpectedWins(leagueID, year)
-	if err != nil {
-		return fmt.Errorf("failed to finalize season expected wins for year %d: %w", year, err)
-	}
-	logging.Infof("Successfully finalized season expected wins for year %d", year)
-
-	return nil
-}
-
-func processExpectedWinsAllYearsWithRecalc(leagueID uint) error {
-	db := database.DB
-
-	var years []uint
-	err := db.Model(&models.Matchup{}).
-		Where("league_id = ?", leagueID).
-		Distinct("year").
-		Order("year DESC").
-		Pluck("year", &years).Error
-
-	if err != nil {
-		return fmt.Errorf("failed to get years with matchup data: %w", err)
-	}
-
-	if len(years) == 0 {
-		logging.Infof("No years found with matchup data")
-		return nil
-	}
-
-	logging.Infof("Found %d years to process: %v", len(years), years)
-
-	for _, year := range years {
-		logging.Infof("Processing year %d", year)
-		if err := processExpectedWinsForYearWithRecalc(leagueID, year); err != nil {
-			logging.Errorf("Failed to process year %d: %v", year, err)
-			continue
-		}
-		logging.Infof("Successfully processed year %d", year)
 	}
 
 	return nil

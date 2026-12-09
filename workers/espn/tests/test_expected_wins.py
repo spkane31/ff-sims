@@ -1,6 +1,9 @@
 """Tests for the expected wins Monte Carlo simulation activity."""
+import random
+
 import psycopg
 import pytest
+from temporalio.testing import ActivityEnvironment
 
 from activities.expected_wins import (
     ExpectedWinsParams,
@@ -8,6 +11,7 @@ from activities.expected_wins import (
     _calculate_sos,
     _extract_team_weekly_scores,
     _run_monte_carlo,
+    _simulate_season_outcomes,
     _weekly_expected_wins_for_week,
     calculate_and_store_expected_wins,
     get_matchup_years,
@@ -69,6 +73,11 @@ def _seed_matchup(
         row = cur.fetchone()
         conn.commit()
         return row[0] if row else 0
+
+
+def _run_activity(params: ExpectedWinsParams) -> None:
+    # The activity heartbeats, which needs an activity context.
+    ActivityEnvironment().run(calculate_and_store_expected_wins, params)
 
 
 def _seed_credentials(conn: psycopg.Connection, espn_league_id: str) -> None:
@@ -215,6 +224,85 @@ def test_weekly_expected_wins_returns_empty_for_no_matchups():
 # Integration tests against real DB
 # ---------------------------------------------------------------------------
 
+def _scores(rows):
+    """rows[w][i] is team i+1's score in week w+1."""
+    return (
+        {i + 1: {w + 1: row[i] for w, row in enumerate(rows)} for i in range(len(rows[0]))},
+        list(range(1, len(rows) + 1)),
+    )
+
+
+def _assert_distribution(dist, length):
+    assert len(dist) == length
+    assert sum(dist) == pytest.approx(1.0)
+
+
+def test_simulate_season_outcomes_dominant_team_finishes_first():
+    # Team 1 has the top score every week and team 4 the bottom score.
+    team_scores, weeks = _scores([
+        [150, 100, 90, 50],
+        [140, 110, 95, 60],
+        [145, 90, 100, 55],
+    ])
+    outcomes = _simulate_season_outcomes(team_scores, weeks, 2000, random.Random(1))
+    final = outcomes[3]
+    for team_id in (1, 2, 3, 4):
+        win_dist, place_dist = final[team_id]
+        _assert_distribution(win_dist, 4)
+        _assert_distribution(place_dist, 4)
+    assert final[1][0][3] == 1
+    assert final[1][1][0] == 1
+    assert final[4][1][3] == 1
+
+
+def test_simulate_season_outcomes_no_back_to_back_rematches():
+    # Team 2 loses only to team 1. The league never schedules the same opponent
+    # in consecutive weeks, so team 2 cannot go 0-2; pairing each week
+    # independently would give it a 1/9 chance.
+    team_scores, weeks = _scores([
+        [150, 120, 90, 80],
+        [150, 120, 90, 80],
+    ])
+    outcomes = _simulate_season_outcomes(team_scores, weeks, 5000, random.Random(1))
+    win_dist = outcomes[2][2][0]
+    assert win_dist[0] == 0
+    assert win_dist[1] == pytest.approx(2 / 3, abs=0.03)
+
+
+def test_simulate_season_outcomes_points_break_win_ties():
+    # Team 4 wins at most once (it only beats team 1 in week 2) and team 3
+    # always wins at least once, so team 4 finishes first only by winning a
+    # 1-1 tie against team 3. Team 3 scored more points (197 to 194).
+    team_scores, weeks = _scores([
+        [100, 99, 98, 97],
+        [1, 99, 98, 97],
+    ])
+    outcomes = _simulate_season_outcomes(team_scores, weeks, 5000, random.Random(1))
+    assert outcomes[2][4][1][0] == 0
+
+
+def test_simulate_season_outcomes_reports_every_week_prefix():
+    # Team 1 is unbeatable for two weeks, then scores 10 in week 3.
+    team_scores, weeks = _scores([
+        [150, 100, 90, 50],
+        [150, 100, 90, 50],
+        [10, 100, 90, 50],
+    ])
+    outcomes = _simulate_season_outcomes(team_scores, weeks, 1000, random.Random(1))
+    assert sorted(outcomes) == [1, 2, 3]
+    win_dist, _ = outcomes[2][1]
+    _assert_distribution(win_dist, 3)
+    assert win_dist[2] == 1
+    win_dist, _ = outcomes[3][1]
+    _assert_distribution(win_dist, 4)
+    assert win_dist[3] == 0
+
+
+def test_simulate_season_outcomes_odd_team_count_returns_empty():
+    team_scores, weeks = _scores([[100, 90, 80]])
+    assert _simulate_season_outcomes(team_scores, weeks, 100, random.Random(1)) == {}
+
+
 def test_calculate_and_store_expected_wins_basic(db_conn):
     eid = "ew9001"
     league_id = _seed_league(db_conn, eid)
@@ -229,7 +317,7 @@ def test_calculate_and_store_expected_wins_basic(db_conn):
     _seed_matchup(db_conn, league_id, 2, 2024, t1, t3, 100.0, 105.0)
     _seed_matchup(db_conn, league_id, 2, 2024, t2, t4, 90.0, 115.0)
 
-    calculate_and_store_expected_wins(ExpectedWinsParams(espn_league_id=eid, year=2024))
+    _run_activity(ExpectedWinsParams(espn_league_id=eid, year=2024))
 
     with db_conn.cursor() as cur:
         cur.execute(
@@ -240,6 +328,17 @@ def test_calculate_and_store_expected_wins_basic(db_conn):
 
     # 4 teams × 2 weeks = 8 records
     assert count == 8
+
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "SELECT week, win_distribution, place_distribution FROM weekly_expected_wins "
+            "WHERE league_id = %s AND year = %s",
+            (league_id, 2024),
+        )
+        rows = cur.fetchall()
+    for week, win_dist, place_dist in rows:
+        _assert_distribution(win_dist, week + 1)
+        _assert_distribution(place_dist, 4)
 
 
 def test_calculate_and_store_expected_wins_season_finalized(db_conn):
@@ -253,7 +352,7 @@ def test_calculate_and_store_expected_wins_season_finalized(db_conn):
     _seed_matchup(db_conn, league_id, 1, 2024, t1, t2, 110.0, 95.0)
     _seed_matchup(db_conn, league_id, 1, 2024, t3, t4, 120.0, 80.0)
 
-    calculate_and_store_expected_wins(ExpectedWinsParams(espn_league_id=eid, year=2024))
+    _run_activity(ExpectedWinsParams(espn_league_id=eid, year=2024))
 
     with db_conn.cursor() as cur:
         cur.execute(
@@ -277,8 +376,8 @@ def test_calculate_and_store_expected_wins_is_idempotent(db_conn):
     _seed_matchup(db_conn, league_id, 1, 2024, t3, t4, 120.0, 80.0)
 
     params = ExpectedWinsParams(espn_league_id=eid, year=2024)
-    calculate_and_store_expected_wins(params)
-    calculate_and_store_expected_wins(params)  # second run should not create duplicates
+    _run_activity(params)
+    _run_activity(params)  # second run should not create duplicates
 
     with db_conn.cursor() as cur:
         cur.execute(
@@ -292,7 +391,7 @@ def test_calculate_and_store_expected_wins_no_matchups(db_conn):
     eid = "ew9004"
     _seed_league(db_conn, eid)
     # Should complete without error and write nothing
-    calculate_and_store_expected_wins(ExpectedWinsParams(espn_league_id=eid, year=2024))
+    _run_activity(ExpectedWinsParams(espn_league_id=eid, year=2024))
 
 
 def test_calculate_and_store_expected_wins_cumulative_wins(db_conn):
@@ -309,7 +408,7 @@ def test_calculate_and_store_expected_wins_cumulative_wins(db_conn):
     _seed_matchup(db_conn, league_id, 2, 2024, t1, t3, 150.0, 50.0)
     _seed_matchup(db_conn, league_id, 2, 2024, t2, t4, 100.0, 90.0)
 
-    calculate_and_store_expected_wins(ExpectedWinsParams(espn_league_id=eid, year=2024))
+    _run_activity(ExpectedWinsParams(espn_league_id=eid, year=2024))
 
     with db_conn.cursor() as cur:
         cur.execute(
