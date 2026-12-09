@@ -29,6 +29,7 @@ export interface Team {
   points: TeamPoints;
   expectedWins?: TeamExpectedWins;
   winDistribution?: number[];
+  placeDistribution?: number[];
   rank: number;
   playoffChance: number;
 }

@@ -10,65 +10,6 @@ import (
 	"gorm.io/gorm"
 )
 
-func TestFinalizeSeasonExpectedWins(t *testing.T) {
-	db := setupTestDBForSeason()
-	createSeasonTestData(db)
-
-	// Set the database connection for the module
-	originalDB := database.DB
-	database.DB = db
-	defer func() { database.DB = originalDB }()
-
-	err := FinalizeSeasonExpectedWins(1, 2024)
-	if err != nil {
-		t.Fatalf("Failed to finalize season: %v", err)
-	}
-
-	// Verify season records were created
-	var seasonRecords []models.SeasonExpectedWins
-	err = db.Where("league_id = ? AND year = ?", 1, 2024).Find(&seasonRecords).Error
-	if err != nil {
-		t.Fatalf("Failed to fetch season records: %v", err)
-	}
-
-	if len(seasonRecords) == 0 {
-		t.Error("Expected season records to be created")
-	}
-
-	// Check that season data is populated
-	for _, record := range seasonRecords {
-		if record.ExpectedWins <= 0 {
-			t.Errorf("Expected wins should be > 0, got %.3f for team %d", record.ExpectedWins, record.TeamID)
-		}
-		if record.FinalWeek == 0 {
-			t.Errorf("Final week should be set, got 0 for team %d", record.TeamID)
-		}
-	}
-}
-
-func TestCalculateSeasonAggregates(t *testing.T) {
-	db := setupTestDBForSeason()
-	createSeasonTestData(db)
-
-	aggregates, err := models.CalculateSeasonAggregates(db, 1, 2024, 2)
-	if err != nil {
-		t.Fatalf("Failed to calculate season aggregates: %v", err)
-	}
-
-	if aggregates.TotalPointsFor <= 0 {
-		t.Errorf("Expected total points for > 0, got %.2f", aggregates.TotalPointsFor)
-	}
-	if aggregates.TotalPointsAgainst <= 0 {
-		t.Errorf("Expected total points against > 0, got %.2f", aggregates.TotalPointsAgainst)
-	}
-	if aggregates.GamesPlayed != 2 {
-		t.Errorf("Expected 2 games played, got %d", aggregates.GamesPlayed)
-	}
-	if aggregates.AveragePointsFor <= 0 {
-		t.Errorf("Expected average points for > 0, got %.2f", aggregates.AveragePointsFor)
-	}
-}
-
 func TestGetSeasonExpectedWinsRankings(t *testing.T) {
 	db := setupTestDBForSeason()
 	createSeasonTestData(db)

@@ -373,6 +373,7 @@ export default function LeagueDashboard() {
         });
 
   const winScale = getWinChartScale(visibleSeasonStandings.map((team) => team.winDistribution));
+  const placeScale = getWinChartScale(visibleSeasonStandings.map((team) => team.placeDistribution));
   const pointColumn = (field: PointField, label: string): DataTableColumn<Team> => ({
     id: field,
     header: pointDisplay === "average" ? `${label} / G` : label,
@@ -412,6 +413,17 @@ export default function LeagueDashboard() {
           header: <WinChartHeader scale={winScale} />,
           cell: (team: Team) => (
             <StandingsWinChart name={team.name} rank={team.rank} distribution={team.winDistribution} scale={winScale} />
+          ),
+        }]
+      : []),
+    ...(placeScale.peak > 0
+      ? [{
+          id: "placeDistribution",
+          header: <WinChartHeader scale={placeScale} variant="places" />,
+          cell: (team: Team) => (
+            <StandingsWinChart
+              name={team.name} rank={team.rank} distribution={team.placeDistribution} scale={placeScale} variant="places"
+            />
           ),
         }]
       : []),

@@ -17,8 +17,6 @@ import (
 
 var (
 	dataDir          string
-	skipExpectedWins bool
-	processYear      uint
 	uploadYear       uint
 	leagueExternalID string
 	platform         string
@@ -113,40 +111,16 @@ func main() {
 				}
 				logging.Infof("Processing league %s (internal ID %d), year %d from %s",
 					p.externalID, leagueID, p.year, p.dir)
-				if err := etl.UploadWithOptions(p.dir, leagueID, !skipExpectedWins); err != nil {
+				if err := etl.Upload(p.dir, leagueID); err != nil {
 					return err
 				}
 			}
 			return nil
 		},
 	}
-	uploadCmd.Flags().BoolVar(&skipExpectedWins, "skip-expected-wins", false, "Skip expected wins calculations during ETL")
 	uploadCmd.Flags().UintVar(&uploadYear, "year", 0, "Specific year to process (0 = all years)")
 
-	xwinsCmd := &cobra.Command{
-		Use:   "xwins",
-		Short: "Calculate expected wins",
-		Long:  "Calculate expected wins for fantasy football teams based on their performance",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if leagueExternalID == "" {
-				return fmt.Errorf("--league-id is required")
-			}
-			leagueID, err := resolveLeagueID(leagueExternalID, platform)
-			if err != nil {
-				return err
-			}
-			if processYear > 0 {
-				logging.Infof("Running expected wins calculation for year %d only", processYear)
-			} else {
-				logging.Infof("Running expected wins calculation for all years")
-			}
-			return etl.ProcessExpectedWinsWithYear(leagueID, processYear)
-		},
-	}
-	xwinsCmd.Flags().UintVar(&processYear, "year", 0, "Specific year to process for expected wins (0 = all years, starting with most recent)")
-
 	rootCmd.AddCommand(uploadCmd)
-	rootCmd.AddCommand(xwinsCmd)
 
 	rootCmd.SilenceUsage = true
 	rootCmd.CompletionOptions.DisableDefaultCmd = true
