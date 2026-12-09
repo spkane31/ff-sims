@@ -186,14 +186,9 @@ export default function LeagueDashboard() {
     [teams]
   );
 
-  const visibleSeasonStandings = useMemo(
-    () =>
-      seasonStandings.filter(
-        (team) =>
-          !team.owner.includes("Knapp") && !team.owner.includes("Landry")
-      ),
-    [seasonStandings]
-  );
+  // Every team on the season's schedule shows here, including owners left out
+  // of the all-time views; the API limits the list to that season.
+  const visibleSeasonStandings = seasonStandings;
 
   const headToHeadRecords = useMemo(() => {
     if (!schedule?.data?.matchups || !filteredTeams) {
