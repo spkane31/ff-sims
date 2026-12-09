@@ -67,6 +67,8 @@ export default function LeagueDashboard() {
     isLoading: isScheduleLoading,
     error: scheduleError,
   } = useSchedule(id);
+  const [years, setYears] = useState<number[]>([]);
+  const [selectedYear, setSelectedYear] = useState<number | null>(null);
   const [seasonYear, setSeasonYear] = useState<number | null>(null);
   const [seasonStandings, setSeasonStandings] = useState<Team[]>([]);
   const [isStandingsLoading, setIsStandingsLoading] = useState(true);
@@ -81,22 +83,42 @@ export default function LeagueDashboard() {
 
     let cancelled = false;
 
-    async function fetchCurrentStandings() {
+    async function fetchYears() {
+      try {
+        const { years } = await leaguesService.getLeagueYears(id);
+        if (cancelled) return;
+        setYears(years);
+        setSelectedYear(years[0] ?? null);
+        if (!years.length) {
+          setSeasonYear(null);
+          setSeasonStandings([]);
+          setIsStandingsLoading(false);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setStandingsError(err instanceof Error ? err : new Error("Failed to fetch league years"));
+          setIsStandingsLoading(false);
+        }
+      }
+    }
+
+    fetchYears();
+    return () => {
+      cancelled = true;
+    };
+  }, [id]);
+
+  useEffect(() => {
+    if (!id || selectedYear === null) return;
+
+    let cancelled = false;
+
+    async function fetchSeasonStandings() {
       try {
         setIsStandingsLoading(true);
         setStandingsError(null);
 
-        const { years } = await leaguesService.getLeagueYears(id);
-        const latestYear = years[0];
-        if (!latestYear) {
-          if (!cancelled) {
-            setSeasonYear(null);
-            setSeasonStandings([]);
-          }
-          return;
-        }
-
-        const response = await expectedWinsService.getCurrentSeasonStandings(id, latestYear);
+        const response = await expectedWinsService.getCurrentSeasonStandings(id, selectedYear!);
         if (cancelled) return;
 
         setSeasonYear(response.year);
@@ -108,7 +130,7 @@ export default function LeagueDashboard() {
       } catch (err) {
         if (!cancelled) {
           setStandingsError(
-            err instanceof Error ? err : new Error("Failed to fetch current standings")
+            err instanceof Error ? err : new Error("Failed to fetch standings")
           );
         }
       } finally {
@@ -116,11 +138,11 @@ export default function LeagueDashboard() {
       }
     }
 
-    fetchCurrentStandings();
+    fetchSeasonStandings();
     return () => {
       cancelled = true;
     };
-  }, [id]);
+  }, [id, selectedYear]);
 
   useEffect(() => {
     if (seasonYear === null || isScheduleLoading) {
@@ -513,7 +535,7 @@ export default function LeagueDashboard() {
       {/* This season */}
       <section className="space-y-6">
         <h2 className="text-sm font-semibold uppercase tracking-wide" style={{ color: "var(--text-muted)" }}>
-          This season
+          {selectedYear === null || selectedYear === years[0] ? "This season" : `${selectedYear} season`}
         </h2>
 
         <Card>
@@ -529,20 +551,37 @@ export default function LeagueDashboard() {
                   </p>
                 )}
               </div>
-              {!isStandingsLoading && sortedTeams.length > 0 && (
-                <label className="flex items-center gap-2 text-xs font-medium">
-                  Points
-                  <select
-                    aria-label="Point display"
-                    value={pointDisplay}
-                    onChange={(event) => setPointDisplay(event.target.value as PointDisplay)}
-                    className="rounded-md border bg-[var(--surface-raised)] px-2 py-1.5"
-                  >
-                    <option value="average">Per game</option>
-                    <option value="total">Season totals</option>
-                  </select>
-                </label>
-              )}
+              <div className="flex flex-wrap items-center gap-3">
+                {years.length > 1 && (
+                  <label className="flex items-center gap-2 text-xs font-medium">
+                    Season
+                    <select
+                      aria-label="Season"
+                      value={selectedYear ?? ""}
+                      onChange={(event) => setSelectedYear(Number(event.target.value))}
+                      className="rounded-md border bg-[var(--surface-raised)] px-2 py-1.5"
+                    >
+                      {years.map((year) => (
+                        <option key={year} value={year}>{year}</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                {!isStandingsLoading && sortedTeams.length > 0 && (
+                  <label className="flex items-center gap-2 text-xs font-medium">
+                    Points
+                    <select
+                      aria-label="Point display"
+                      value={pointDisplay}
+                      onChange={(event) => setPointDisplay(event.target.value as PointDisplay)}
+                      className="rounded-md border bg-[var(--surface-raised)] px-2 py-1.5"
+                    >
+                      <option value="average">Per game</option>
+                      <option value="total">Season totals</option>
+                    </select>
+                  </label>
+                )}
+              </div>
             </div>
             {isStandingsLoading ? (
               <div className="space-y-2">
