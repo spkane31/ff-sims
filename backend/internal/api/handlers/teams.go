@@ -544,6 +544,24 @@ func GetCurrentSeasonStandings(c *gin.Context) {
 		return
 	}
 
+	// The table lists every team on that season's regular-season schedule,
+	// including teams later hidden from the all-time views.
+	var seasonTeamIDs []uint
+	if err := database.DB.Raw(
+		"SELECT home_team_id FROM matchups WHERE league_id = ? AND year = ? AND game_type = 'NONE' "+
+			"UNION SELECT away_team_id FROM matchups WHERE league_id = ? AND year = ? AND game_type = 'NONE'",
+		leagueID, yearUint, leagueID, yearUint,
+	).Scan(&seasonTeamIDs).Error; err != nil {
+		slog.Error("Failed to fetch season teams", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch teams"})
+		return
+	}
+	inSeason := make(map[uint]bool, len(seasonTeamIDs))
+	for _, id := range seasonTeamIDs {
+		inSeason[id] = true
+	}
+	allTeams = slices.DeleteFunc(allTeams, func(team models.Team) bool { return !inSeason[team.ID] })
+
 	var matchups []models.Matchup
 	if err := database.DB.Where("league_id = ? AND year = ? AND completed = true", leagueID, yearUint).Find(&matchups).Error; err != nil {
 		slog.Error("Failed to fetch matchups", "error", err)
