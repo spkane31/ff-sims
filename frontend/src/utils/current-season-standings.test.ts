@@ -17,6 +17,7 @@ test("maps API expected wins into the homepage standings row", () => {
       expected_losses: 1.33,
       win_luck: -0.67,
       win_distribution: [0, 0, 0, 0, 0.33, 0.67, 0],
+      place_distribution: [0.5, 0.3, 0.2, 0],
     },
     1,
   );
@@ -28,4 +29,5 @@ test("maps API expected wins into the homepage standings row", () => {
     seasonsPlayed: 1,
   });
   assert.deepEqual(team.winDistribution, [0, 0, 0, 0, 0.33, 0.67, 0]);
+  assert.deepEqual(team.placeDistribution, [0.5, 0.3, 0.2, 0]);
 });

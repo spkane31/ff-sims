@@ -67,46 +67,84 @@ func (sg *ScheduleGenerator) GenerateRegularSeasonSchedule(teams []models.Team, 
 }
 
 func (sg *ScheduleGenerator) tryGenerateSchedule(teams []models.Team, year uint, leagueID uint) ([]models.Matchup, error) {
-	var schedule []models.Matchup
-	gamesPlayed := make(map[[2]uint]int)
-	lastOpponent := make(map[uint]uint)
+	teamIDs := make([]uint, len(teams))
+	for i, team := range teams {
+		teamIDs[i] = team.ID
+	}
 
-	for week := 1; week <= sg.config.RegularWeeks; week++ {
-		weekMatches, err := sg.generateWeekMatches(teams, uint(week), year, leagueID, gamesPlayed, lastOpponent)
-		if err != nil {
-			return nil, err
-		}
-		schedule = append(schedule, weekMatches...)
-		for _, match := range weekMatches {
-			key := sg.makeTeamPairKey(match.HomeTeamID, match.AwayTeamID)
-			gamesPlayed[key]++
-			lastOpponent[match.HomeTeamID] = match.AwayTeamID
-			lastOpponent[match.AwayTeamID] = match.HomeTeamID
+	weeks, err := sg.tryGeneratePairings(teamIDs, sg.config.RegularWeeks)
+	if err != nil {
+		return nil, err
+	}
+
+	var schedule []models.Matchup
+	for i, pairs := range weeks {
+		week := uint(i + 1)
+		gameDate := time.Date(int(year), 9, int(week*7), 13, 0, 0, 0, time.UTC) // Sunday 1 PM
+		for _, pair := range pairs {
+			schedule = append(schedule, models.Matchup{
+				LeagueID:   leagueID,
+				Week:       week,
+				Year:       year,
+				HomeTeamID: pair[0],
+				AwayTeamID: pair[1],
+				GameDate:   gameDate,
+				GameType:   "regular",
+				IsPlayoff:  false,
+				Completed:  false,
+			})
 		}
 	}
 	return schedule, nil
 }
 
-// generateWeekMatches generates all matchups for a single week
-func (sg *ScheduleGenerator) generateWeekMatches(teams []models.Team, week uint, year uint, leagueID uint, gamesPlayed map[[2]uint]int, lastOpponent map[uint]uint) ([]models.Matchup, error) {
-	numTeams := len(teams)
-	teamsAvailable := make([]uint, numTeams)
-	for i, team := range teams {
-		teamsAvailable[i] = team.ID
+// generatePairings draws a random schedule of numWeeks weeks as team ID
+// pairs, retrying the whole schedule when greedy week-by-week pairing corners
+// itself (it has no cross-week backtracking).
+func (sg *ScheduleGenerator) generatePairings(teamIDs []uint, numWeeks int) ([][][2]uint, error) {
+	const maxScheduleAttempts = 50
+	for attempt := 0; attempt < maxScheduleAttempts; attempt++ {
+		weeks, err := sg.tryGeneratePairings(teamIDs, numWeeks)
+		if err == nil {
+			return weeks, nil
+		}
 	}
+	return nil, errors.New("failed to generate complete schedule - constraints too restrictive")
+}
 
-	var matches []models.Matchup
-	maxAttempts := 100
+func (sg *ScheduleGenerator) tryGeneratePairings(teamIDs []uint, numWeeks int) ([][][2]uint, error) {
+	weeks := make([][][2]uint, 0, numWeeks)
+	gamesPlayed := make(map[[2]uint]int)
+	lastOpponent := make(map[uint]uint)
+
+	for week := 1; week <= numWeeks; week++ {
+		pairs, err := sg.generateWeekPairs(teamIDs, gamesPlayed, lastOpponent)
+		if err != nil {
+			return nil, err
+		}
+		weeks = append(weeks, pairs)
+		for _, pair := range pairs {
+			gamesPlayed[sg.makeTeamPairKey(pair[0], pair[1])]++
+			lastOpponent[pair[0]] = pair[1]
+			lastOpponent[pair[1]] = pair[0]
+		}
+	}
+	return weeks, nil
+}
+
+// generateWeekPairs pairs every team for a single week as (home, away) IDs.
+func (sg *ScheduleGenerator) generateWeekPairs(teamIDs []uint, gamesPlayed map[[2]uint]int, lastOpponent map[uint]uint) ([][2]uint, error) {
+	const maxAttempts = 100
+	buffer := make([]uint, len(teamIDs))
+	pairs := make([][2]uint, 0, len(teamIDs)/2)
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		matches = []models.Matchup{}
-		availableTeams := make([]uint, len(teamsAvailable))
-		copy(availableTeams, teamsAvailable)
-
+		pairs = pairs[:0]
+		availableTeams := buffer
+		copy(availableTeams, teamIDs)
 		sg.shuffleTeams(availableTeams)
 
 		success := true
-
 		for len(availableTeams) >= 2 {
 			homeTeamID := availableTeams[0]
 			availableTeams = availableTeams[1:]
@@ -127,25 +165,11 @@ func (sg *ScheduleGenerator) generateWeekMatches(teams []models.Team, week uint,
 
 			awayTeamID := availableTeams[validOpponentIndex]
 			availableTeams = append(availableTeams[:validOpponentIndex], availableTeams[validOpponentIndex+1:]...)
-
-			gameDate := time.Date(int(year), 9, int(week*7), 13, 0, 0, 0, time.UTC) // Sunday 1 PM
-			match := models.Matchup{
-				LeagueID:   leagueID,
-				Week:       week,
-				Year:       year,
-				HomeTeamID: homeTeamID,
-				AwayTeamID: awayTeamID,
-				GameDate:   gameDate,
-				GameType:   "regular",
-				IsPlayoff:  false,
-				Completed:  false,
-			}
-
-			matches = append(matches, match)
+			pairs = append(pairs, [2]uint{homeTeamID, awayTeamID})
 		}
 
 		if success && len(availableTeams) == 0 {
-			return matches, nil
+			return pairs, nil
 		}
 	}
 

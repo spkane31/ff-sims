@@ -135,6 +135,37 @@ func TestProcessWeeklyExpectedWins(t *testing.T) {
 	}
 }
 
+func TestProcessWeeklyExpectedWins_StoresSeasonDistributions(t *testing.T) {
+	t.Setenv("EXPECTED_WINS_SIMULATIONS", "500")
+	db := setupTestDB()
+	createTestData(db)
+
+	originalDB := database.DB
+	database.DB = db
+	defer func() { database.DB = originalDB }()
+
+	if err := ProcessWeeklyExpectedWins(1, 2024, 2); err != nil {
+		t.Fatalf("Failed to process weekly expected wins: %v", err)
+	}
+
+	var records []models.WeeklyExpectedWins
+	if err := db.Where("league_id = ? AND year = ? AND week = ?", 1, 2024, 2).Find(&records).Error; err != nil {
+		t.Fatalf("Failed to fetch weekly records: %v", err)
+	}
+	if len(records) != 4 {
+		t.Fatalf("Expected 4 weekly records, got %d", len(records))
+	}
+	for _, record := range records {
+		// Two weeks played gives 0-2 wins, and four teams gives four places.
+		assertDistribution(t, "win distribution", record.WinDistribution, 3)
+		assertDistribution(t, "place distribution", record.PlaceDistribution, 4)
+		// Team 3 had the top score in week 2, so it always wins at least once.
+		if record.TeamID == 3 && record.WinDistribution[0] != 0 {
+			t.Errorf("team 3 P(0 wins) = %f, want 0", record.WinDistribution[0])
+		}
+	}
+}
+
 func TestProcessWeeklyExpectedWins_NoCompletedGames(t *testing.T) {
 	db := setupTestDB()
 

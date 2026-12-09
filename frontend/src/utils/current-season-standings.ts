@@ -16,6 +16,7 @@ export interface CurrentSeasonStandingInput {
   expected_losses?: number;
   win_luck?: number;
   win_distribution?: number[];
+  place_distribution?: number[];
 }
 
 export interface CurrentSeasonStandingTeam {
@@ -44,6 +45,7 @@ export interface CurrentSeasonStandingTeam {
     seasonsPlayed: number;
   };
   winDistribution?: number[];
+  placeDistribution?: number[];
   rank: number;
   playoffChance: number;
 }
@@ -72,6 +74,7 @@ export function toSeasonStandingTeam(
     points: standing.points,
     expectedWins,
     winDistribution: standing.win_distribution,
+    placeDistribution: standing.place_distribution,
     rank,
     playoffChance: 0,
   };

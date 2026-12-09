@@ -34,6 +34,11 @@ type WeeklyExpectedWins struct {
 	StrengthOfSchedule   float64 `json:"strength_of_schedule"` // Average opponent strength
 	WeeklyWinProbability float64 `json:"weekly_win_probability"`
 
+	// Season-to-date distributions from the joint schedule simulation:
+	// WinDistribution[w] is P(w wins), PlaceDistribution[p] is P(place p+1).
+	WinDistribution   []float64 `json:"win_distribution,omitempty" gorm:"serializer:json;type:jsonb"`
+	PlaceDistribution []float64 `json:"place_distribution,omitempty" gorm:"serializer:json;type:jsonb"`
+
 	// Performance context
 	TeamScore         float64 `json:"team_score"`
 	OpponentScore     float64 `json:"opponent_score"`

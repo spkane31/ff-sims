@@ -11,10 +11,24 @@ export function getWinChartScale(distributions: (number[] | undefined)[]) {
 
 type WinChartScale = ReturnType<typeof getWinChartScale>;
 
-export function WinChartHeader({ scale }: { scale: WinChartScale }) {
+// "wins" charts index i as i wins; "places" charts index i as place i + 1.
+export type DistributionVariant = "wins" | "places";
+
+const ordinal = new Intl.PluralRules("en-US", { type: "ordinal" });
+const ordinalSuffix: Record<string, string> = { one: "st", two: "nd", few: "rd", other: "th" };
+
+export function formatPlace(place: number) {
+  return `${place}${ordinalSuffix[ordinal.select(place)]}`;
+}
+
+function distributionLabel(index: number, variant: DistributionVariant) {
+  return variant === "places" ? index + 1 : index;
+}
+
+export function WinChartHeader({ scale, variant = "wins" }: { scale: WinChartScale; variant?: DistributionVariant }) {
   return (
     <div className="min-w-[clamp(9rem,36vw,23rem)]">
-      Simulated wins
+      {variant === "places" ? "Simulated place" : "Simulated wins"}
       <div aria-hidden="true" className="relative mt-2 h-3 text-[10px] font-normal tabular-nums">
         {scale.ticks.map((wins) => (
           <span
@@ -22,7 +36,7 @@ export function WinChartHeader({ scale }: { scale: WinChartScale }) {
             className="absolute -translate-x-1/2"
             style={{ left: `${100 * (wins + 0.5) / scale.wins.length}%` }}
           >
-            {wins}
+            {distributionLabel(wins, variant)}
           </span>
         ))}
       </div>
@@ -35,11 +49,12 @@ interface StandingsWinChartProps {
   rank: number;
   distribution?: number[];
   scale: WinChartScale;
+  variant?: DistributionVariant;
 }
 
-export function StandingsWinChart({ name, rank, distribution, scale }: StandingsWinChartProps) {
+export function StandingsWinChart({ name, rank, distribution, scale, variant = "wins" }: StandingsWinChartProps) {
   if (!distribution?.length || !scale.peak) {
-    return <span aria-label="Win distribution unavailable">—</span>;
+    return <span aria-label={`${variant === "places" ? "Place" : "Win"} distribution unavailable`}>—</span>;
   }
 
   const data = scale.wins.map((wins) => ({ wins, probability: distribution[wins] ?? 0 }));
@@ -48,7 +63,7 @@ export function StandingsWinChart({ name, rank, distribution, scale }: Standings
       <div className="absolute inset-0">
         <BarChart
           responsive width="100%" height="100%" data={data} barCategoryGap={0}
-          title={`${name} simulated wins for games played`}
+          title={`${name} simulated ${variant === "places" ? "place" : "wins"} for games played`}
           margin={{ top: 0, bottom: 0, left: 0, right: 0 }}
         >
           <XAxis hide dataKey="wins" />
@@ -64,7 +79,9 @@ export function StandingsWinChart({ name, rank, distribution, scale }: Standings
               const percent = probability * 100;
               return (
                 <div role="status" className="rounded border bg-[var(--chart-tooltip-bg)] px-2 py-1 text-xs text-[var(--chart-tooltip-text)] shadow-sm">
-                  {label} {label === 1 ? "win" : "wins"} · {percent > 0 && percent < 0.1 ? "<0.1" : percent.toFixed(1)}%
+                  {variant === "places"
+                    ? formatPlace(Number(label) + 1)
+                    : `${label} ${label === 1 ? "win" : "wins"}`} · {percent > 0 && percent < 0.1 ? "<0.1" : percent.toFixed(1)}%
                 </div>
               );
             }}

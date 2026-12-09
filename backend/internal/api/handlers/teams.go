@@ -565,6 +565,9 @@ func GetCurrentSeasonStandings(c *gin.Context) {
 		TotalActualLosses      int
 		WeekCount              int
 		WeeklyWinProbabilities []float64
+		// Latest week's joint-simulation distributions (rows arrive in week order).
+		WinDistribution   []float64
+		PlaceDistribution []float64
 	}
 
 	expectedWinsMap := make(map[uint]*TeamExpectedWinsSummary)
@@ -577,6 +580,8 @@ func GetCurrentSeasonStandings(c *gin.Context) {
 		// Sum the weekly expected wins (not cumulative - use WeeklyExpectedWins field)
 		summary.TotalExpectedWins += ew.WeeklyExpectedWins
 		summary.WeeklyWinProbabilities = append(summary.WeeklyWinProbabilities, ew.WeeklyExpectedWins)
+		summary.WinDistribution = ew.WinDistribution
+		summary.PlaceDistribution = ew.PlaceDistribution
 		summary.TotalExpectedLosses += ew.WeeklyExpectedLosses
 		if ew.WeeklyActualWin {
 			summary.TotalActualWins++
@@ -630,7 +635,12 @@ func GetCurrentSeasonStandings(c *gin.Context) {
 		if summary, exists := expectedWinsMap[team.ID]; exists {
 			standing.ExpectedWins = &summary.TotalExpectedWins
 			standing.ExpectedLosses = &summary.TotalExpectedLosses
-			standing.WinDistribution = simulation.WinTotalProbabilities(summary.WeeklyWinProbabilities)
+			standing.WinDistribution = summary.WinDistribution
+			if len(standing.WinDistribution) == 0 {
+				// Rows written before the joint simulation existed.
+				standing.WinDistribution = simulation.WinTotalProbabilities(summary.WeeklyWinProbabilities)
+			}
+			standing.PlaceDistribution = summary.PlaceDistribution
 			winLuck := float64(standing.Record.Wins) - summary.TotalExpectedWins
 			standing.WinLuck = &winLuck
 		}
@@ -673,8 +683,9 @@ type CurrentSeasonStandingResponse struct {
 	Points          TeamPoints `json:"points"`
 	ExpectedWins    *float64   `json:"expected_wins,omitempty"`
 	ExpectedLosses  *float64   `json:"expected_losses,omitempty"`
-	WinDistribution []float64  `json:"win_distribution,omitempty"`
-	WinLuck         *float64   `json:"win_luck,omitempty"`
+	WinDistribution   []float64  `json:"win_distribution,omitempty"`
+	PlaceDistribution []float64  `json:"place_distribution,omitempty"`
+	WinLuck           *float64   `json:"win_luck,omitempty"`
 }
 
 // CreateTeam creates a new team

@@ -4,6 +4,8 @@ import (
 	"backend/internal/database"
 	"backend/internal/models"
 	"log"
+	"math/rand"
+	"time"
 
 	"gorm.io/gorm"
 )
@@ -27,8 +29,13 @@ func ProcessWeeklyExpectedWins(leagueID uint, year uint, week uint) error {
 		return err
 	}
 
+	outcomes, err := simulateSeasonOutcomesThroughWeek(db, leagueID, year, week)
+	if err != nil {
+		log.Printf("Failed to simulate season outcomes for league %d, year %d, week %d: %v", leagueID, year, week, err)
+	}
+
 	for _, team := range teams {
-		err := processTeamWeeklyExpectedWins(db, team, year, week)
+		err := processTeamWeeklyExpectedWins(db, team, year, week, outcomes[team.ID])
 		if err != nil {
 			log.Printf("Failed to process weekly expected wins for team %d: %v", team.ID, err)
 			// Continue with other teams even if one fails
@@ -39,7 +46,7 @@ func ProcessWeeklyExpectedWins(leagueID uint, year uint, week uint) error {
 }
 
 // processTeamWeeklyExpectedWins processes expected wins for a single team
-func processTeamWeeklyExpectedWins(db *gorm.DB, team models.Team, year uint, week uint) error {
+func processTeamWeeklyExpectedWins(db *gorm.DB, team models.Team, year uint, week uint, outcome SeasonOutcome) error {
 	// Get all matchups for this team through current week (for cumulative calculation)
 	teamMatchupsThrough, err := GetTeamMatchupsThroughWeek(db, team.ID, year, week)
 	if err != nil {
@@ -166,10 +173,25 @@ func processTeamWeeklyExpectedWins(db *gorm.DB, team models.Team, year uint, wee
 		OpponentScore:        oppScore,
 		OpponentTeamID:       opponentID,
 		PointDifferential:    pointDiff,
+		WinDistribution:      outcome.WinDistribution,
+		PlaceDistribution:    outcome.PlaceDistribution,
 	}
 
 	// Save to database
 	return models.SaveWeeklyExpectedWins(db, weeklyRecord)
+}
+
+// simulateSeasonOutcomesThroughWeek runs the joint season simulation over every
+// completed regular-season week up to and including week.
+func simulateSeasonOutcomesThroughWeek(db *gorm.DB, leagueID uint, year uint, week uint) (map[uint]SeasonOutcome, error) {
+	var matchups []models.Matchup
+	err := db.Where("league_id = ? AND year = ? AND week <= ? AND completed = true AND game_type = ?", leagueID, year, week, "NONE").
+		Find(&matchups).Error
+	if err != nil {
+		return nil, err
+	}
+	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
+	return SimulateSeasonOutcomes(convertMatchupsToPointers(matchups), week, GetExpectedWinsConfig().NumSimulations, rng)
 }
 
 // Helper functions
