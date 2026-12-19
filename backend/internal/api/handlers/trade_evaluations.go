@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
 	"time"
@@ -188,9 +189,24 @@ func CreateTradeEvaluation(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to evaluate trade"})
 	}
 
+	// A context deadline alone cannot interrupt a blocked request-body read.
+	// Apply the same deadline to the connection before the slot can be held
+	// by a client that never finishes sending its JSON.
+	readDeadline, _ := ctx.Deadline()
+	if err := http.NewResponseController(c.Writer).SetReadDeadline(readDeadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		fail(err)
+		return
+	}
+
 	var body tradeEvaluationRequest
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, tradeEvalMaxBody)
 	if err := json.NewDecoder(c.Request.Body).Decode(&body); err != nil {
+		var readErr net.Error
+		if ctx.Err() != nil || (errors.As(err, &readErr) && readErr.Timeout()) {
+			c.Header("Connection", "close")
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "timeout"})
+			return
+		}
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "Request body too large"})
