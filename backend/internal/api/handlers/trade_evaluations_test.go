@@ -1,11 +1,14 @@
 package handlers
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -303,5 +306,80 @@ func TestTradeEvaluationLimits(t *testing.T) {
 	t.Cleanup(func() { tradeEvalTimeout = original })
 	if code, raw := postTradeEvaluation(t, "1", body); code != http.StatusServiceUnavailable {
 		t.Errorf("expired deadline: %d %s", code, raw)
+	}
+}
+
+// Four clients can monopolize the public evaluator by sending JSON that
+// never finishes. A real server is necessary because httptest.ResponseRecorder
+// cannot reproduce a blocked socket read.
+func TestSlowTradeEvaluationBodiesReleaseSlots(t *testing.T) {
+	newTradeEvalTestDB(t)
+	_, roster := getRosterSnapshot(t, "1")
+	body := tradeBody(1, selectable(t, roster, 1)[:1], 2, nil, "ppr")
+
+	original := tradeEvalTimeout
+	tradeEvalTimeout = time.Second
+	t.Cleanup(func() { tradeEvalTimeout = original })
+	server := httptest.NewServer(tradeEvalRouter())
+	defer server.Close()
+	client := server.Client()
+	client.Timeout = 3 * time.Second
+
+	var connections []net.Conn
+	defer func() {
+		for _, conn := range connections {
+			conn.Close()
+		}
+	}()
+	for i := 0; i < cap(tradeEvalSlots); i++ {
+		conn, err := net.DialTimeout("tcp", server.Listener.Addr().String(), time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		connections = append(connections, conn)
+		if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		// Declare a longer body than we send and leave the socket open.
+		if _, err := fmt.Fprintf(conn, "POST /leagues/1/trade-evaluations HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{", server.Listener.Addr()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for len(tradeEvalSlots) != cap(tradeEvalSlots) {
+		if time.Now().After(deadline) {
+			t.Fatal("slow clients did not occupy all evaluation slots")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	post := func() int {
+		t.Helper()
+		resp, err := client.Post(server.URL+"/leagues/1/trade-evaluations", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+	if got := post(); got != http.StatusTooManyRequests {
+		t.Fatalf("while all slots are occupied: status = %d, want 429", got)
+	}
+
+	// Keep the attacking sockets open beyond the evaluation timeout.
+	time.Sleep(tradeEvalTimeout + 200*time.Millisecond)
+	if got := post(); got != http.StatusOK {
+		t.Fatalf("after evaluation timeout with four stalled clients: status = %d, want 200", got)
+	}
+	for _, conn := range connections {
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Errorf("stalled client status = %d, want 503", resp.StatusCode)
+		}
 	}
 }
