@@ -34,6 +34,8 @@ func SetupRouter(r *gin.Engine) {
 	leagueScoped.GET("/expected-wins/season/:year", handlers.GetSeasonExpectedWins)
 	leagueScoped.GET("/expected-wins/rankings/:year", handlers.GetSeasonRankings)
 	leagueScoped.GET("/expected-wins/luck/:year", handlers.GetLuckDistribution)
+	leagueScoped.GET("/roster-snapshot", handlers.GetRosterSnapshot)
+	leagueScoped.POST("/trade-evaluations", handlers.CreateTradeEvaluation)
 
 	v1.GET("/transactions", handlers.GetTransactions)
 
