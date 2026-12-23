@@ -10,6 +10,28 @@ const BASE_URL = process.env.NEXT_PUBLIC_API_URL ||
   );
 
 /**
+ * A non-2xx response. The message matches the plain Error this client threw
+ * before, and status and body let a caller tell API errors apart.
+ */
+export class ApiError extends Error {
+  readonly status: number;
+  readonly body: unknown;
+
+  constructor(status: number, statusText: string, body: unknown) {
+    super(`API error: ${status} ${statusText}`);
+    this.name = 'ApiError';
+    this.status = status;
+    this.body = body;
+  }
+}
+
+async function errorBody(response: Response): Promise<unknown> {
+  const contentType = response.headers.get('content-type');
+  if (!contentType || !contentType.includes('application/json')) return null;
+  return response.json().catch(() => null);
+}
+
+/**
  * Generic API request function with error handling
  */
 async function request<T>(
@@ -32,7 +54,7 @@ async function request<T>(
     const response = await fetch(url, config);
 
     if (!response.ok) {
-      throw new Error(`API error: ${response.status} ${response.statusText}`);
+      throw new ApiError(response.status, response.statusText, await errorBody(response));
     }
 
     // Check if response is JSON
