@@ -58,6 +58,7 @@ export const LEAGUE_MORE_ITEMS: MoreMenuItem[] = [
   { label: "Simulations", href: (id) => `/league/${id}/simulations` },
   { label: "Draft Rewind", href: (id) => `/league/${id}/draft` },
   { label: "Transactions", href: (id) => `/league/${id}/transactions` },
+  { label: "Trade Evaluator", href: (id) => `/league/${id}/trade-evaluator` },
 ];
 
 // Global context (no leagueId in the route: home, /players, /admin, /trades, /drafts).
