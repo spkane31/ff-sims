@@ -1,7 +1,7 @@
 import { Button } from "@/components/ui/button";
 import { FOCUS_RING } from "@/components/design-system/focus-ring";
 import type { RosterSnapshotPlayer, RosterSnapshotTeam } from "@/services/tradeEvaluatorService";
-import type { Side, TradeProblem } from "@/utils/trade-evaluator";
+import { slotGroup, type SlotGroup, type Side, type TradeProblem } from "@/utils/trade-evaluator";
 
 // Lineup order for starters; unknown slots sort last, keeping roster order.
 const SLOT_ORDER = ["QB", "OP", "RB", "WR", "TE", "FLEX", "D/ST", "K"];
@@ -11,10 +11,11 @@ function slotRank(slot: string) {
   return index === -1 ? SLOT_ORDER.length : index;
 }
 
-const GROUPS: { label: string; match: (slot: string) => boolean }[] = [
-  { label: "Starters", match: (slot) => slot !== "BE" && slot !== "IR" },
-  { label: "Bench", match: (slot) => slot === "BE" },
-  { label: "IR", match: (slot) => slot === "IR" },
+const GROUPS: { label: string; group: SlotGroup }[] = [
+  { label: "Starters", group: "starter" },
+  { label: "Bench", group: "bench" },
+  { label: "IR", group: "ir" },
+  { label: "Reserve", group: "reserve" },
 ];
 
 export function problemMessage(problem: TradeProblem): string {
@@ -99,7 +100,7 @@ export default function TradeSidePicker({
         </label>
         <select
           id={selectId}
-          className={`min-h-11 rounded-md border border-[var(--border-strong)] bg-[var(--surface-raised)] px-3 text-sm text-[var(--text-primary)] ${FOCUS_RING}`}
+          className={`min-h-11 w-full min-w-0 rounded-md border border-[var(--border-strong)] bg-[var(--surface-raised)] px-3 text-sm text-[var(--text-primary)] ${FOCUS_RING}`}
           value={teamId ?? ""}
           onChange={(event) => onTeamChange(event.target.value || undefined)}
         >
@@ -122,7 +123,7 @@ export default function TradeSidePicker({
               className="flex items-center justify-between gap-3 rounded-md border px-3 py-2 text-sm"
               style={{ borderColor: "var(--status-danger-fg)", backgroundColor: "var(--status-danger-bg)", color: "var(--status-danger-fg)" }}
             >
-              <span>{problemMessage(problem)}</span>
+              <span className="min-w-0 [overflow-wrap:anywhere]">{problemMessage(problem)}</span>
               <Button type="button" size="sm" variant="outline" onClick={() => onRemoveProblem(problem)}>
                 Remove
               </Button>
@@ -138,7 +139,7 @@ export default function TradeSidePicker({
           </p>
           {GROUPS.map((group) => {
             const players = team.players
-              .filter((player) => group.match(player.slot))
+              .filter((player) => slotGroup(player.slot) === group.group)
               .sort((x, y) => slotRank(x.slot) - slotRank(y.slot));
             if (players.length === 0) return null;
             return (

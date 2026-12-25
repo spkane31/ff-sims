@@ -11,9 +11,12 @@ import {
   createRequestTracker,
   evaluationProblem,
   formatChange,
+  isActiveScoring,
   parseTradeQuery,
+  resultView,
   rosterMatchesResult,
   rosterMoveNotes,
+  slotGroup,
   starterRows,
   teamSummary,
   tradeKey,
@@ -253,4 +256,40 @@ test("API errors map to messages, and 422 asks for a roster reload", () => {
 test("the roster and an evaluation match only when both read the same snapshot", () => {
   assert.equal(rosterMatchesResult(roster, evaluation()), true);
   assert.equal(rosterMatchesResult(roster, evaluation({ rosterCapturedAt: "2026-12-23T11:00:02.1Z" })), false);
+});
+
+test("a result is current only while it matches the live roster, the trade on screen and a valid form", () => {
+  const key = tradeKey(parseTradeQuery({ a: "9", b: "10", send_a: "102", send_b: "201" }));
+  const valid = parseTradeQuery({ a: "9", b: "10", send_a: "102", send_b: "201" });
+  const shown = { key, result: evaluation() };
+
+  assert.deepEqual(resultView(shown, roster, validateTrade(valid, roster), key), { kind: "current" });
+  assert.deepEqual(resultView(shown, roster, [], tradeKey({ ...valid, sendB: ["202"] })), { kind: "outdated" });
+
+  // The trade key reads bogus scoring as PPR, so the flagged form must still mark the result stale.
+  const bogus = { ...valid, scoring: "bogus" };
+  assert.equal(tradeKey(bogus), key);
+  assert.deepEqual(resultView(shown, roster, validateTrade(bogus, roster), tradeKey(bogus)), { kind: "outdated" });
+
+  // A retry during a roster refresh can return a result from the older snapshot; once the
+  // newer roster lands it must not show as current.
+  const refreshed = { ...roster, capturedAt: "2026-12-23T11:00:02.1Z" };
+  assert.deepEqual(resultView(shown, refreshed, [], key), { kind: "roster_changed", rosterCapturedAt: refreshed.capturedAt });
+  // A result from a newer snapshot than the page names the result's capture time.
+  const newer = { key, result: evaluation({ rosterCapturedAt: refreshed.capturedAt }) };
+  assert.deepEqual(resultView(newer, roster, [], key), { kind: "roster_changed", rosterCapturedAt: refreshed.capturedAt });
+});
+
+test("the active scoring preset is the one in the URL, PPR when missing, and none when invalid", () => {
+  assert.equal(isActiveScoring({ sendA: [], sendB: [] }, "ppr"), true);
+  assert.equal(isActiveScoring({ sendA: [], sendB: [], scoring: "std" }, "std"), true);
+  assert.equal(isActiveScoring({ sendA: [], sendB: [], scoring: "std" }, "ppr"), false);
+  assert.equal(isActiveScoring({ sendA: [], sendB: [], scoring: "bogus" }, "ppr"), false);
+});
+
+test("picker groups follow the evaluator's starting slots, so reserve slots are not starters", () => {
+  for (const slot of ["QB", "RB", "RB/WR", "WR/TE", "OP", "FLEX", "D/ST", "K", "P", "HC"]) assert.equal(slotGroup(slot), "starter", slot);
+  assert.equal(slotGroup("BE"), "bench");
+  assert.equal(slotGroup("IR"), "ir");
+  for (const slot of ["ER", "Rookie", "SLOT_30"]) assert.equal(slotGroup(slot), "reserve", slot);
 });
