@@ -19,9 +19,9 @@ import {
   SCORING_OPTIONS,
   createRequestTracker,
   evaluationProblem,
+  isActiveScoring,
   parseTradeQuery,
-  rosterMatchesResult,
-  scoringOf,
+  resultView,
   tradeKey,
   tradeQuery,
   tradeRequest,
@@ -42,8 +42,6 @@ type Evaluation =
   | { status: "idle" }
   | { status: "pending"; key: string }
   | { status: "done"; key: string; result: TradeEvaluationResponse }
-  // The evaluation read a different roster snapshot than the page shows.
-  | { status: "roster_changed"; key: string; result: TradeEvaluationResponse }
   | { status: "error"; key: string; problem: EvaluationProblem };
 
 function sendsOf(state: TradeState, side: Side) {
@@ -71,6 +69,11 @@ function TradeEvaluator({ leagueId, state, onChange }: {
   useEffect(() => { keyRef.current = currentKey; }, [currentKey]);
 
   const snapshot = roster.data;
+  const snapshotRef = useRef(snapshot);
+  useEffect(() => { snapshotRef.current = snapshot; }, [snapshot]);
+  // A roster reload is in flight. Evaluating now would check the trade against
+  // the roster that is being replaced, so evaluation waits for it.
+  const refreshing = roster.isLoading && snapshot !== null;
   const problems = useMemo(() => (snapshot ? validateTrade(state, snapshot) : []), [snapshot, state]);
   const built = snapshot ? tradeRequest(state, snapshot) : { reason: "Rosters are loading." };
   // Only a request for the trade on screen blocks another one. A request for
@@ -79,7 +82,7 @@ function TradeEvaluator({ leagueId, state, onChange }: {
   const refetchRoster = roster.refetch;
 
   const evaluate = useCallback(async (target: TradeState) => {
-    if (!snapshot) return;
+    if (!snapshot || refreshing) return;
     const next = tradeRequest(target, snapshot);
     if (!("request" in next)) return;
     const key = tradeKey(target);
@@ -92,12 +95,11 @@ function TradeEvaluator({ leagueId, state, onChange }: {
         if (tracker.current.isLatest(token)) setEvaluation({ status: "idle" });
         return;
       }
-      if (rosterMatchesResult(snapshot, result)) {
-        setEvaluation({ status: "done", key, result });
-      } else {
-        setEvaluation({ status: "roster_changed", key, result });
-        void refetchRoster();
-      }
+      setEvaluation({ status: "done", key, result });
+      // The API read a newer snapshot than the page has: load it. The result
+      // is shown only once the roster on screen matches it (resultView).
+      const live = snapshotRef.current;
+      if (live && Date.parse(result.rosterCapturedAt) > Date.parse(live.capturedAt)) void refetchRoster();
     } catch (error) {
       if (!tracker.current.accepts(token, keyRef.current)) {
         if (tracker.current.isLatest(token)) setEvaluation({ status: "idle" });
@@ -107,7 +109,7 @@ function TradeEvaluator({ leagueId, state, onChange }: {
       setEvaluation({ status: "error", key, problem });
       if (problem.reloadRoster) void refetchRoster();
     }
-  }, [leagueId, refetchRoster, snapshot]);
+  }, [leagueId, refetchRoster, refreshing, snapshot]);
 
   function update(next: TradeState) {
     keyRef.current = tradeKey(next);
@@ -115,6 +117,7 @@ function TradeEvaluator({ leagueId, state, onChange }: {
   }
 
   function changeScoring(scoring: Scoring) {
+    if (isActiveScoring(state, scoring)) return;
     const next = { ...state, scoring };
     update(next);
     // Re-run only when the result on screen, or the request in flight, is for
@@ -155,13 +158,11 @@ function TradeEvaluator({ leagueId, state, onChange }: {
     return <ErrorState message="The league's rosters could not be loaded." onRetry={() => void roster.refetch()} />;
   }
 
-  const shown = evaluation.status === "done" || evaluation.status === "roster_changed" ? evaluation : null;
-  // A result whose snapshot differs from the roster on screen is shown only
-  // once the reloaded roster matches it and the trade is still valid.
-  const showResult = shown && (shown.status === "done" || (rosterMatchesResult(snapshot, shown.result) && problems.length === 0));
-  const outdated = Boolean(shown && shown.key !== currentKey);
+  const shown = evaluation.status === "done" ? evaluation : null;
+  const view = shown ? resultView(shown, snapshot, problems, currentKey) : null;
   const globalProblems = problems.filter((problem) => !("side" in problem));
-  const scoringProblem = problems.find((problem) => problem.kind === "bad_scoring");
+  const canEvaluate = !pending && !refreshing && "request" in built;
+  const blockedReason = refreshing ? "Rosters are reloading." : "reason" in built ? built.reason : null;
 
   return (
     <div className="flex flex-col gap-5">
@@ -194,7 +195,7 @@ function TradeEvaluator({ leagueId, state, onChange }: {
       {globalProblems.length > 0 && (
         <ul className="flex flex-col gap-2">
           {globalProblems.map((problem) => (
-            <li key={problem.kind} role="alert" className="text-sm font-medium text-[var(--status-danger-fg)]">
+            <li key={problem.kind} role="alert" className="text-sm font-medium text-[var(--status-danger-fg)] [overflow-wrap:anywhere]">
               {problemMessage(problem)}
             </li>
           ))}
@@ -206,7 +207,7 @@ function TradeEvaluator({ leagueId, state, onChange }: {
           <span className="text-xs font-medium text-[var(--text-secondary)]">Scoring</span>
           <div className="flex gap-2">
             {SCORING_OPTIONS.map((option) => {
-              const active = !scoringProblem && scoringOf(state) === option.value;
+              const active = isActiveScoring(state, option.value);
               return (
                 <Button
                   key={option.value}
@@ -223,11 +224,11 @@ function TradeEvaluator({ leagueId, state, onChange }: {
           </div>
         </div>
         <div className="flex flex-col gap-1">
-          <Button type="button" size="lg" disabled={pending || !("request" in built)} onClick={() => void evaluate(state)}>
+          <Button type="button" size="lg" disabled={!canEvaluate} onClick={() => void evaluate(state)}>
             {pending ? "Evaluating…" : "Evaluate trade"}
           </Button>
         </div>
-        {!("request" in built) && <p className="pb-2 text-sm text-[var(--text-secondary)]">{built.reason}</p>}
+        {!pending && blockedReason && <p className="pb-2 text-sm text-[var(--text-secondary)]">{blockedReason}</p>}
       </div>
 
       {pending && (
@@ -239,25 +240,25 @@ function TradeEvaluator({ leagueId, state, onChange }: {
       {evaluation.status === "error" && evaluation.key === currentKey && (
         <ErrorState
           message={evaluation.problem.message}
-          onRetry={evaluation.problem.retry ? () => void evaluate(state) : undefined}
+          onRetry={evaluation.problem.retry && !refreshing ? () => void evaluate(state) : undefined}
         />
       )}
-      {shown && !showResult && (
+      {view?.kind === "roster_changed" && (
         <ErrorState
-          message={`Rosters updated at ${formatTime(shown.result.rosterCapturedAt)}. Check the trade and evaluate again.`}
-          onRetry={problems.length === 0 && "request" in built ? () => void evaluate(state) : undefined}
+          message={`Rosters updated at ${formatTime(view.rosterCapturedAt)}. Check the trade and evaluate again.`}
+          onRetry={canEvaluate ? () => void evaluate(state) : undefined}
         />
       )}
-      {!pending && shown && showResult && (
+      {!pending && shown && view && view.kind !== "roster_changed" && (
         <>
-          {outdated && (
+          {view.kind === "outdated" && (
             <p role="status" className="text-sm font-medium text-[var(--status-warning-fg)]">
               Trade changed. Evaluate again to update these results.
             </p>
           )}
           <TradeResult
             result={shown.result}
-            outdated={outdated}
+            outdated={view.kind === "outdated"}
             playerName={(id) => snapshot.teams.flatMap((team) => team.players).find((player) => player.playerId === id)?.name ?? `Player ${id}`}
           />
         </>
