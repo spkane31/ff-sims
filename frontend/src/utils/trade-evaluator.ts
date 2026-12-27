@@ -47,6 +47,27 @@ export function scoringOf(state: TradeState): Scoring {
   return isScoring(state.scoring) ? state.scoring : "ppr";
 }
 
+/** The preset the URL names, PPR when it names none; an invalid value matches no preset. */
+export function isActiveScoring(state: TradeState, scoring: Scoring): boolean {
+  return (state.scoring ?? "ppr") === scoring;
+}
+
+// Lineup slots that score, matching isStartingSlot in backend/internal/tradeeval:
+// ESPN position slots 0-19 and FLEX. Bench, IR and the reserve slots (ER,
+// Rookie and any unnamed slot) do not.
+const STARTING_SLOTS = new Set([
+  "QB", "TQB", "RB", "RB/WR", "WR", "WR/TE", "TE", "OP", "DT", "DE", "LB", "DL", "CB", "S", "DB", "DP", "D/ST", "K", "P", "HC", "FLEX",
+]);
+
+export type SlotGroup = "starter" | "bench" | "ir" | "reserve";
+
+export function slotGroup(slot: string): SlotGroup {
+  if (STARTING_SLOTS.has(slot)) return "starter";
+  if (slot === "BE") return "bench";
+  if (slot === "IR") return "ir";
+  return "reserve";
+}
+
 function single(value: string | string[] | undefined): string | undefined {
   const raw = Array.isArray(value) ? value[0] : value;
   return raw ? raw : undefined;
@@ -156,6 +177,55 @@ export function createRequestTracker() {
 
 export function rosterMatchesResult(roster: RosterSnapshotResponse, result: TradeEvaluationResponse) {
   return Date.parse(roster.capturedAt) === Date.parse(result.rosterCapturedAt);
+}
+
+export type ResultView =
+  /** The result read a different snapshot than the roster on screen; the time is the newer one. */
+  | { kind: "roster_changed"; rosterCapturedAt: string }
+  | { kind: "current" }
+  | { kind: "outdated" };
+
+/**
+ * How to show a finished evaluation, judged against the live roster and form
+ * rather than the ones the request started with, so a slow request or a
+ * roster refresh can never leave a stale result marked current.
+ */
+export function resultView(
+  shown: { key: string; result: TradeEvaluationResponse },
+  roster: RosterSnapshotResponse,
+  problems: TradeProblem[],
+  currentKey: string,
+): ResultView {
+  if (!rosterMatchesResult(roster, shown.result)) {
+    const newer = Date.parse(shown.result.rosterCapturedAt) > Date.parse(roster.capturedAt) ? shown.result.rosterCapturedAt : roster.capturedAt;
+    return { kind: "roster_changed", rosterCapturedAt: newer };
+  }
+  return shown.key === currentKey && problems.length === 0 ? { kind: "current" } : { kind: "outdated" };
+}
+
+/**
+ * What a scoring change does to the evaluation. It re-runs only when the
+ * result on screen, the request in flight or an already queued re-run is for
+ * the trade on screen. During a roster refresh the re-run is queued, because
+ * the request would be checked against the roster being replaced.
+ */
+export function scoringChangeAction(input: {
+  shownKey: string | null;
+  pendingKey: string | null;
+  queuedKey: string | null;
+  currentKey: string;
+  refreshing: boolean;
+}): "rerun" | "queue" | "none" {
+  const { shownKey, pendingKey, queuedKey, currentKey, refreshing } = input;
+  if (shownKey !== currentKey && pendingKey !== currentKey && queuedKey !== currentKey) return "none";
+  return refreshing ? "queue" : "rerun";
+}
+
+/** Whether a queued re-run fires now, keeps waiting, or is dropped because the trade changed. */
+export function queuedRerun(queuedKey: string | null, currentKey: string, refreshing: boolean): "none" | "wait" | "run" | "drop" {
+  if (queuedKey === null) return "none";
+  if (refreshing) return "wait";
+  return queuedKey === currentKey ? "run" : "drop";
 }
 
 export interface EvaluationProblem {

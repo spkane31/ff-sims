@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { LEAGUE_NAV_ITEMS } from "./nav-items";
+import { LEAGUE_MORE_ITEMS, LEAGUE_NAV_ITEMS } from "./nav-items";
 import { isActiveNavItem } from "./navigation";
 
 test("only the exact league overview route activates Overview", () => {
@@ -34,4 +34,11 @@ test("league navigation exposes a direct Home destination", () => {
 
   assert.equal(homeItem?.label, "Home");
   assert.equal(homeItem?.href(), "/");
+});
+
+test("every league's More menu links to its own trade evaluator", () => {
+  const item = LEAGUE_MORE_ITEMS.find((entry) => entry.label === "Trade Evaluator");
+
+  assert.equal(item?.href("1"), "/league/1/trade-evaluator");
+  assert.equal(item?.href("42"), "/league/42/trade-evaluator");
 });
