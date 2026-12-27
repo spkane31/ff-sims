@@ -1,6 +1,7 @@
 import Link from "next/link";
 import type { Matchup } from "@/types/models";
 import type { TeamRecord } from "@/utils/schedule-weeks";
+import type { MatchupProjection } from "@/utils/matchup-projections";
 
 interface ScheduleWeekBlockProps {
   leagueId: number;
@@ -8,6 +9,8 @@ interface ScheduleWeekBlockProps {
   games: Matchup[];
   records: Map<number, TeamRecord>;
   highlightTeamId: number | null;
+  /** Best-lineup projection for an upcoming game, preferred over ESPN's. */
+  projectionFor?: (game: Matchup) => MatchupProjection | null;
 }
 
 function formatRecord(record?: TeamRecord): string {
@@ -15,10 +18,15 @@ function formatRecord(record?: TeamRecord): string {
   return `(${record.wins}-${record.losses}-${record.ties})`;
 }
 
-function formatScore(game: Matchup, side: "home" | "away"): string {
+function formatScore(
+  game: Matchup,
+  side: "home" | "away",
+  projection: MatchupProjection | null
+): string {
   if (game.completed) {
     return (side === "home" ? game.homeScore : game.awayScore).toFixed(2);
   }
+  if (projection) return projection[side].toFixed(2);
   const projected =
     side === "home" ? game.homeProjectedScore : game.awayProjectedScore;
   return projected > 0 ? projected.toFixed(2) : "--";
@@ -32,7 +40,15 @@ export default function ScheduleWeekBlock({
   games,
   records,
   highlightTeamId,
+  projectionFor,
 }: ScheduleWeekBlockProps) {
+  const projections = new Map(
+    games.map((game) => [game.id, projectionFor?.(game) ?? null])
+  );
+  // A two-week championship is projected over both of its scoring weeks.
+  const span = Array.from(projections.values()).find(
+    (p) => p !== null && p.lastWeek > p.firstWeek
+  );
   return (
     <section>
       <h3
@@ -40,6 +56,14 @@ export default function ScheduleWeekBlock({
         style={{ color: "var(--text-primary)" }}
       >
         {label}
+        {span && (
+          <span
+            className="ml-2 text-sm font-normal"
+            style={{ color: "var(--text-muted)" }}
+          >
+            Projected over Weeks {span.firstWeek}–{span.lastWeek}
+          </span>
+        )}
       </h3>
       <div
         className="overflow-x-auto border-t"
@@ -115,7 +139,7 @@ export default function ScheduleWeekBlock({
                         fontWeight: awayWon ? 700 : 400,
                       }}
                     >
-                      {formatScore(game, "away")}
+                      {formatScore(game, "away", projections.get(game.id) ?? null)}
                     </Link>
                   </td>
                   <td
@@ -136,7 +160,7 @@ export default function ScheduleWeekBlock({
                         fontWeight: homeWon ? 700 : 400,
                       }}
                     >
-                      {formatScore(game, "home")}
+                      {formatScore(game, "home", projections.get(game.id) ?? null)}
                     </Link>
                   </td>
                   <td className="py-2.5 px-2 text-right">{team("home")}</td>
