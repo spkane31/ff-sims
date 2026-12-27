@@ -203,6 +203,31 @@ export function resultView(
   return shown.key === currentKey && problems.length === 0 ? { kind: "current" } : { kind: "outdated" };
 }
 
+/**
+ * What a scoring change does to the evaluation. It re-runs only when the
+ * result on screen, the request in flight or an already queued re-run is for
+ * the trade on screen. During a roster refresh the re-run is queued, because
+ * the request would be checked against the roster being replaced.
+ */
+export function scoringChangeAction(input: {
+  shownKey: string | null;
+  pendingKey: string | null;
+  queuedKey: string | null;
+  currentKey: string;
+  refreshing: boolean;
+}): "rerun" | "queue" | "none" {
+  const { shownKey, pendingKey, queuedKey, currentKey, refreshing } = input;
+  if (shownKey !== currentKey && pendingKey !== currentKey && queuedKey !== currentKey) return "none";
+  return refreshing ? "queue" : "rerun";
+}
+
+/** Whether a queued re-run fires now, keeps waiting, or is dropped because the trade changed. */
+export function queuedRerun(queuedKey: string | null, currentKey: string, refreshing: boolean): "none" | "wait" | "run" | "drop" {
+  if (queuedKey === null) return "none";
+  if (refreshing) return "wait";
+  return queuedKey === currentKey ? "run" : "drop";
+}
+
 export interface EvaluationProblem {
   message: string;
   reloadRoster: boolean;

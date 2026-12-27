@@ -21,7 +21,9 @@ import {
   evaluationProblem,
   isActiveScoring,
   parseTradeQuery,
+  queuedRerun,
   resultView,
+  scoringChangeAction,
   tradeKey,
   tradeQuery,
   tradeRequest,
@@ -116,13 +118,27 @@ function TradeEvaluator({ leagueId, state, onChange }: {
     onChange(next);
   }
 
+  // A scoring change made during a roster refresh, waiting to re-run.
+  const queuedKey = useRef<string | null>(null);
+  useEffect(() => {
+    const action = queuedRerun(queuedKey.current, currentKey, refreshing);
+    if (action === "run" || action === "drop") queuedKey.current = null;
+    if (action === "run") void evaluate(state);
+  }, [currentKey, evaluate, refreshing, state]);
+
   function changeScoring(scoring: Scoring) {
     if (isActiveScoring(state, scoring)) return;
     const next = { ...state, scoring };
     update(next);
-    // Re-run only when the result on screen, or the request in flight, is for
-    // this same trade.
-    if ((evaluation.status === "done" || evaluation.status === "pending") && evaluation.key === currentKey) void evaluate(next);
+    const action = scoringChangeAction({
+      shownKey: evaluation.status === "done" ? evaluation.key : null,
+      pendingKey: evaluation.status === "pending" ? evaluation.key : null,
+      queuedKey: queuedKey.current,
+      currentKey,
+      refreshing,
+    });
+    if (action === "rerun") void evaluate(next);
+    if (action === "queue") queuedKey.current = tradeKey(next);
   }
 
   function removeProblem(problem: TradeProblem) {

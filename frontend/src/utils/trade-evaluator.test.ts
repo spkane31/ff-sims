@@ -13,7 +13,9 @@ import {
   formatChange,
   isActiveScoring,
   parseTradeQuery,
+  queuedRerun,
   resultView,
+  scoringChangeAction,
   rosterMatchesResult,
   rosterMoveNotes,
   slotGroup,
@@ -292,4 +294,24 @@ test("picker groups follow the evaluator's starting slots, so reserve slots are 
   assert.equal(slotGroup("BE"), "bench");
   assert.equal(slotGroup("IR"), "ir");
   for (const slot of ["ER", "Rookie", "SLOT_30"]) assert.equal(slotGroup(slot), "reserve", slot);
+});
+
+test("a scoring change re-runs the trade on screen now, or after a roster refresh finishes", () => {
+  const ppr = tradeKey(parseTradeQuery({ a: "9", b: "10", send_a: "102" }));
+  const half = tradeKey(parseTradeQuery({ a: "9", b: "10", send_a: "102", scoring: "half_ppr" }));
+  const idle = { shownKey: null, pendingKey: null, queuedKey: null, currentKey: ppr, refreshing: false };
+
+  assert.equal(scoringChangeAction(idle), "none", "nothing evaluated yet");
+  assert.equal(scoringChangeAction({ ...idle, shownKey: ppr }), "rerun");
+  assert.equal(scoringChangeAction({ ...idle, pendingKey: ppr }), "rerun");
+  assert.equal(scoringChangeAction({ ...idle, shownKey: "other" }), "none", "the result is for a different trade");
+  // During a refresh the request would read the roster being replaced, so it waits.
+  assert.equal(scoringChangeAction({ ...idle, shownKey: ppr, refreshing: true }), "queue");
+  // A second change during the same refresh keeps the queued re-run for the newest scoring.
+  assert.equal(scoringChangeAction({ ...idle, shownKey: ppr, queuedKey: half, currentKey: half, refreshing: true }), "queue");
+
+  assert.equal(queuedRerun(half, half, true), "wait");
+  assert.equal(queuedRerun(half, half, false), "run");
+  assert.equal(queuedRerun(half, ppr, false), "drop", "the trade changed during the refresh");
+  assert.equal(queuedRerun(null, ppr, false), "none");
 });
