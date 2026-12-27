@@ -159,12 +159,10 @@ type Starter struct {
 	Points   *float64 `json:"points"`
 }
 
-// LineupResult is a team's best lineup for one week. Unprojected lists the
-// roster's players, outside IR, who had no projection and so couldn't start.
+// LineupResult is a team's best lineup for one week.
 type LineupResult struct {
-	Points      float64   `json:"points"`
-	Starters    []Starter `json:"starters"`
-	Unprojected []uint    `json:"unprojected"`
+	Points   float64   `json:"points"`
+	Starters []Starter `json:"starters"`
 }
 
 // TeamWeek is one team's result for one week. Change, Before and After are
@@ -343,27 +341,25 @@ func startingSlots(counts map[int]int) []int {
 }
 
 // best returns the team's best lineup. Players in an IR slot never start
-// (Sean's decision, 2026-12-14), and players without a projection for the
-// selected scoring are left out and listed as unprojected.
+// (Sean's decision, 2026-12-14). A player without a projection for the
+// selected scoring counts as 0 points (Sean's decision, 2026-12-27): the
+// captures are complete, so a missing projection means none is expected.
 func best(slots []int, t Team, points map[uint]Projection, scoring Scoring, previous []lineup.Assignment) (*LineupResult, []lineup.Assignment, error) {
 	in := lineup.Input{Slots: make([]lineup.Slot, len(slots)), Previous: previous}
 	for i, id := range slots {
 		in.Slots[i] = lineup.Slot(SlotName(id))
 	}
-	out := &LineupResult{Starters: make([]Starter, len(slots)), Unprojected: []uint{}}
+	out := &LineupResult{Starters: make([]Starter, len(slots))}
 	byID := map[int64]float64{}
 	for _, p := range t.Players {
 		if p.ID == 0 || p.LineupSlotID == SlotIR {
 			continue
 		}
-		proj, ok := points[p.ID]
-		var v *float64
-		if ok {
-			v = proj.points(scoring)
-		}
-		if v == nil {
-			out.Unprojected = append(out.Unprojected, p.ID)
-			continue
+		v := 0.0
+		if proj, ok := points[p.ID]; ok {
+			if projected := proj.points(scoring); projected != nil {
+				v = *projected
+			}
 		}
 		var eligible []lineup.Slot
 		for _, id := range p.EligibleSlotIDs {
@@ -371,10 +367,9 @@ func best(slots []int, t Team, points map[uint]Projection, scoring Scoring, prev
 				eligible = append(eligible, lineup.Slot(SlotName(id)))
 			}
 		}
-		in.Players = append(in.Players, lineup.Player{ID: int64(p.ID), Eligible: eligible, Points: *v})
-		byID[int64(p.ID)] = *v
+		in.Players = append(in.Players, lineup.Player{ID: int64(p.ID), Eligible: eligible, Points: v})
+		byID[int64(p.ID)] = v
 	}
-	sort.Slice(out.Unprojected, func(i, j int) bool { return out.Unprojected[i] < out.Unprojected[j] })
 
 	l, err := lineup.Optimize(in)
 	if err != nil {

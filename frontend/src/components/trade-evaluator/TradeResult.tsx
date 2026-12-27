@@ -85,7 +85,6 @@ function Lineup({ title, before, after, playerName }: { title: string; before: L
     ) : (
       <span className="text-[var(--text-muted)]">Empty</span>
     );
-  const unprojected = [...new Set([...before.unprojected, ...after.unprojected])];
   return (
     <div className="min-w-0">
       <h4 className="mb-2 text-sm font-semibold">{title}</h4>
@@ -107,9 +106,6 @@ function Lineup({ title, before, after, playerName }: { title: string; before: L
           ))}
         </tbody>
       </table>
-      {unprojected.length > 0 && (
-        <p className="mt-2 text-xs text-[var(--text-muted)]">No projection: {unprojected.map(playerName).join(", ")}</p>
-      )}
     </div>
   );
 }

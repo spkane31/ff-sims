@@ -133,22 +133,31 @@ func TestTradedIRPlayer(t *testing.T) {
 	}
 }
 
-func TestReceivedPlayerWithoutProjection(t *testing.T) {
+func TestPlayerWithoutProjectionCountsAsZero(t *testing.T) {
 	in := baseInput([]uint{12}, []uint{22})
 	delete(in.Weeks[0].Points, 22)
+	delete(in.Weeks[0].Points, 11) // team A's only QB
 	res, err := tradeeval.Evaluate(in)
 	if err != nil {
 		t.Fatalf("Evaluate: %v", err)
 	}
-	a, b := res.Weeks[0].Teams[0], res.Weeks[0].Teams[1]
-	if len(a.Before.Unprojected) != 0 || !reflect.DeepEqual(a.After.Unprojected, []uint{22}) {
-		t.Errorf("team A unprojected before %v after %v, want none then [22]", a.Before.Unprojected, a.After.Unprojected)
+	a := res.Weeks[0].Teams[0]
+	// A missing projection means the player is projected for nothing, so A's
+	// only QB starts at 0.0 instead of leaving the slot empty.
+	for name, l := range map[string]*tradeeval.LineupResult{"before": a.Before, "after": a.After} {
+		var qb *tradeeval.Starter
+		for i := range l.Starters {
+			if l.Starters[i].Slot == "QB" {
+				qb = &l.Starters[i]
+			}
+		}
+		if qb == nil || qb.PlayerID == nil || *qb.PlayerID != 11 || qb.Points == nil || *qb.Points != 0 {
+			t.Errorf("%s: QB starter = %+v, want player 11 at 0 points", name, qb)
+		}
 	}
-	if !reflect.DeepEqual(b.Before.Unprojected, []uint{22}) || len(b.After.Unprojected) != 0 {
-		t.Errorf("team B unprojected before %v after %v, want [22] then none", b.Before.Unprojected, b.After.Unprojected)
-	}
+	// A projected player still starts ahead of one without a projection.
 	if starter(t, a.After, "RB") == 22 {
-		t.Error("a player without a projection started")
+		t.Error("received player 22 without a projection started over a projected RB")
 	}
 }
 
