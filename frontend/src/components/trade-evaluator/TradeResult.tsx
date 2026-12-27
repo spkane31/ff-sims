@@ -75,12 +75,16 @@ function TeamCard({ result, team, playerName }: { result: TradeEvaluationRespons
 
 function Lineup({ title, before, after, playerName }: { title: string; before: LineupResult; after: LineupResult; playerName: (id: number) => string }) {
   const rows = starterRows(before, after, playerName);
-  const cell = (entry: (typeof rows)[number]["before"], marker: string) =>
+  // Starters leaving the lineup are red in Before, starters joining are green in After.
+  const cell = (entry: (typeof rows)[number]["before"], marker: string, tone: "danger" | "success") =>
     entry ? (
-      <span className={entry.moved ? "font-semibold" : undefined}>
+      <span
+        className={entry.moved ? "-mx-1 rounded px-1 font-semibold" : undefined}
+        style={entry.moved ? { color: `var(--status-${tone}-fg)`, backgroundColor: `var(--status-${tone}-bg)` } : undefined}
+      >
         {entry.moved && <span className="sr-only">{marker} </span>}
         {entry.name}
-        <span className="ml-1 tabular-nums text-[var(--text-muted)]">{entry.points === null ? "—" : entry.points.toFixed(2)}</span>
+        <span className={`ml-1 tabular-nums ${entry.moved ? "" : "text-[var(--text-muted)]"}`}>{entry.points === null ? "—" : entry.points.toFixed(2)}</span>
       </span>
     ) : (
       <span className="text-[var(--text-muted)]">Empty</span>
@@ -100,8 +104,8 @@ function Lineup({ title, before, after, playerName }: { title: string; before: L
           {rows.map((row, index) => (
             <tr key={`${row.slot}-${index}`} className="border-t border-[var(--border-subtle)] align-top">
               <th scope="row" className="py-1 text-left font-medium text-[var(--text-muted)]">{row.slot}</th>
-              <td className="truncate py-1 pr-2">{cell(row.before, "Leaves the lineup:")}</td>
-              <td className="truncate py-1">{cell(row.after, "Joins the lineup:")}</td>
+              <td className="truncate py-1 pr-2">{cell(row.before, "Leaves the lineup:", "danger")}</td>
+              <td className="truncate py-1">{cell(row.after, "Joins the lineup:", "success")}</td>
             </tr>
           ))}
         </tbody>
