@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import { useRouter } from "next/router";
 import { useSchedule } from "@/hooks/useSchedule";
 import { useStrengthOfSchedule, TeamStrength } from "@/hooks/useStrengthOfSchedule";
@@ -19,6 +19,18 @@ import {
   computeSeasonRecords,
   groupScheduleByWeek,
 } from "@/utils/schedule-weeks";
+import { useAsyncQuery } from "@/hooks/useAsyncQuery";
+import {
+  teamProjectionsService,
+  type TeamProjectionsResponse,
+} from "@/services/teamProjectionsService";
+import { matchupProjection } from "@/utils/matchup-projections";
+
+const SCORING_LABELS: Record<string, string> = { ppr: "PPR", half_ppr: "Half-PPR", std: "Standard" };
+
+function formatCapture(value: string) {
+  return new Date(value).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
 
 export default function Schedule() {
   const router = useRouter();
@@ -27,6 +39,17 @@ export default function Schedule() {
   const [selectedTeam, setSelectedTeam] = useState<string>("all");
   const { schedule, isLoading, error } = useSchedule(leagueId, {
     gameType: "all",
+  });
+  // Best-lineup projections for upcoming matchups. Without them (no roster
+  // snapshot, or the weeks have started) a game keeps ESPN's projection.
+  const loadProjections = useCallback(
+    () => teamProjectionsService.get(leagueId).catch(() => null),
+    [leagueId]
+  );
+  const { data: projections } = useAsyncQuery<TeamProjectionsResponse | null>(loadProjections, {
+    initialData: null,
+    enabled: Number.isInteger(leagueId) && leagueId > 0,
+    errorMessage: "Team projections could not be loaded.",
   });
 
   // Server-side filtering now handles playoff detection
@@ -92,6 +115,16 @@ export default function Schedule() {
           selectedTeam === "all" ? null : Number(selectedTeam)
         )
       : [];
+
+  const lastMatchupWeek = Math.max(
+    0,
+    ...scheduleData.filter((g) => g.year === activeYear).map((g) => g.week)
+  );
+  const projectionFor = (game: Matchup) =>
+    matchupProjection(game, lastMatchupWeek, projections);
+  const showsProjections = weekBlocks.some((block) =>
+    block.games.some((game) => projectionFor(game) !== null)
+  );
 
   const targetYear = activeYear;
 
@@ -306,6 +339,14 @@ export default function Schedule() {
               <EmptyState title="No matchups for this season." />
             ) : (
               <div className="space-y-8">
+                {showsProjections && projections && (
+                  <p className="text-sm" style={{ color: "var(--text-muted)" }}>
+                    Upcoming scores are each team&apos;s projected best lineup on{" "}
+                    {projections.projectionCompany === "rotowire" ? "RotoWire" : projections.projectionCompany}{" "}
+                    projections ({SCORING_LABELS[projections.scoring] ?? projections.scoring}), rosters from{" "}
+                    {formatCapture(projections.rosterCapturedAt)}.
+                  </p>
+                )}
                 {weekBlocks.map((block) => (
                   <ScheduleWeekBlock
                     key={block.week}
@@ -313,6 +354,7 @@ export default function Schedule() {
                     label={block.label}
                     games={block.games}
                     records={records}
+                    projectionFor={projectionFor}
                     highlightTeamId={
                       selectedTeam === "all" ? null : Number(selectedTeam)
                     }

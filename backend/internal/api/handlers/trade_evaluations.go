@@ -94,6 +94,7 @@ type snapshotRoster struct {
 	teams     []models.SnapshotTeam
 	players   map[int64]models.Player // by ESPN ID
 	teamNames map[uint]string
+	teamESPN  map[uint]uint // teams.espn_id by teams.id
 }
 
 func loadSnapshotRoster(db *gorm.DB, leagueID uint) (*snapshotRoster, error) {
@@ -118,14 +119,15 @@ func loadSnapshotRoster(db *gorm.DB, leagueID uint) (*snapshotRoster, error) {
 		return nil, err
 	}
 	var rows []models.Team
-	if err := db.Select("id", "name").Where("id IN ?", teamIDs).Find(&rows).Error; err != nil {
+	if err := db.Select("id", "name", "espn_id").Where("id IN ?", teamIDs).Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	names := make(map[uint]string, len(rows))
+	espn := make(map[uint]uint, len(rows))
 	for _, r := range rows {
-		names[r.ID] = r.Name
+		names[r.ID], espn[r.ID] = r.Name, r.ESPNID
 	}
-	return &snapshotRoster{snap: snap, teams: teams, players: players, teamNames: names}, nil
+	return &snapshotRoster{snap: snap, teams: teams, players: players, teamNames: names, teamESPN: espn}, nil
 }
 
 // GetRosterSnapshot returns the league's latest roster snapshot.
@@ -251,58 +253,10 @@ func CreateTradeEvaluation(c *gin.Context) {
 		return
 	}
 
-	in := tradeeval.Input{Request: req, Teams: make([]tradeeval.Team, 0, len(roster.teams)),
-		TradeDeadlineAt: snap.TradeDeadlineAt, Now: now}
-	if in.SlotCounts, err = snap.DecodeSlotCounts(); err != nil {
+	in := tradeeval.Input{Request: req, TradeDeadlineAt: snap.TradeDeadlineAt, Now: now}
+	if in.SlotCounts, in.Teams, in.Weeks, err = evaluationInputs(db, roster, season, horizon); err != nil {
 		fail(err)
 		return
-	}
-	idBySleeper := map[string]uint{}
-	for _, t := range roster.teams {
-		team := tradeeval.Team{ID: t.TeamID, Players: make([]tradeeval.Player, 0, len(t.Players))}
-		for _, sp := range t.Players {
-			p := tradeeval.Player{LineupSlotID: sp.LineupSlotID, EligibleSlotIDs: sp.EligibleSlotIDs}
-			if row, ok := roster.players[sp.ESPNID]; ok {
-				p.ID = row.ID
-				if row.SleeperID != "" {
-					idBySleeper[row.SleeperID] = row.ID
-				}
-			}
-			team.Players = append(team.Players, p)
-		}
-		in.Teams = append(in.Teams, team)
-	}
-
-	if horizon.Status == models.HorizonOK {
-		captures, err := models.LatestCapturesByWeek(db, season, horizon.FirstWeek, horizon.LastWeek, playerProjectionCompany)
-		if err != nil {
-			fail(err)
-			return
-		}
-		captureIDs := make([]int64, 0, len(captures))
-		for _, wc := range captures {
-			captureIDs = append(captureIDs, wc.ID)
-		}
-		sleeperIDs := make([]string, 0, len(idBySleeper))
-		for id := range idBySleeper {
-			sleeperIDs = append(sleeperIDs, id)
-		}
-		points, err := models.ProjectionsForCaptures(db, captureIDs, playerProjectionCompany, sleeperIDs)
-		if err != nil {
-			fail(err)
-			return
-		}
-		for week := horizon.FirstWeek; week <= horizon.LastWeek; week++ {
-			w := tradeeval.Week{Week: week}
-			if wc, ok := captures[week]; ok {
-				at := wc.CapturedAt.UTC()
-				w.CapturedAt, w.Points = &at, map[uint]tradeeval.Projection{}
-				for sleeperID, pp := range points[wc.ID] {
-					w.Points[idBySleeper[sleeperID]] = tradeeval.Projection{PPR: pp.PtsPPR, HalfPPR: pp.PtsHalfPPR, Std: pp.PtsStd}
-				}
-			}
-			in.Weeks = append(in.Weeks, w)
-		}
 	}
 
 	res, err := tradeeval.Evaluate(in)
@@ -331,4 +285,61 @@ func CreateTradeEvaluation(c *gin.Context) {
 		resp.Teams = append(resp.Teams, TradeEvaluationTeam{TeamResult: t, Name: roster.teamNames[t.TeamID]})
 	}
 	c.JSON(http.StatusOK, resp)
+}
+
+// evaluationInputs converts the snapshot roster to evaluator teams and loads
+// the latest projection capture for each horizon week. Weeks are empty unless
+// the horizon is OK. The trade evaluation and team projections both use it.
+func evaluationInputs(db *gorm.DB, roster *snapshotRoster, season string, horizon models.Horizon) (
+	slotCounts map[int]int, teams []tradeeval.Team, weeks []tradeeval.Week, err error) {
+	if slotCounts, err = roster.snap.DecodeSlotCounts(); err != nil {
+		return nil, nil, nil, err
+	}
+	idBySleeper := map[string]uint{}
+	teams = make([]tradeeval.Team, 0, len(roster.teams))
+	for _, t := range roster.teams {
+		team := tradeeval.Team{ID: t.TeamID, Players: make([]tradeeval.Player, 0, len(t.Players))}
+		for _, sp := range t.Players {
+			p := tradeeval.Player{LineupSlotID: sp.LineupSlotID, EligibleSlotIDs: sp.EligibleSlotIDs}
+			if row, ok := roster.players[sp.ESPNID]; ok {
+				p.ID = row.ID
+				if row.SleeperID != "" {
+					idBySleeper[row.SleeperID] = row.ID
+				}
+			}
+			team.Players = append(team.Players, p)
+		}
+		teams = append(teams, team)
+	}
+
+	if horizon.Status == models.HorizonOK {
+		captures, err := models.LatestCapturesByWeek(db, season, horizon.FirstWeek, horizon.LastWeek, playerProjectionCompany)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		captureIDs := make([]int64, 0, len(captures))
+		for _, wc := range captures {
+			captureIDs = append(captureIDs, wc.ID)
+		}
+		sleeperIDs := make([]string, 0, len(idBySleeper))
+		for id := range idBySleeper {
+			sleeperIDs = append(sleeperIDs, id)
+		}
+		points, err := models.ProjectionsForCaptures(db, captureIDs, playerProjectionCompany, sleeperIDs)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		for week := horizon.FirstWeek; week <= horizon.LastWeek; week++ {
+			w := tradeeval.Week{Week: week}
+			if wc, ok := captures[week]; ok {
+				at := wc.CapturedAt.UTC()
+				w.CapturedAt, w.Points = &at, map[uint]tradeeval.Projection{}
+				for sleeperID, pp := range points[wc.ID] {
+					w.Points[idBySleeper[sleeperID]] = tradeeval.Projection{PPR: pp.PtsPPR, HalfPPR: pp.PtsHalfPPR, Std: pp.PtsStd}
+				}
+			}
+			weeks = append(weeks, w)
+		}
+	}
+	return slotCounts, teams, weeks, nil
 }
