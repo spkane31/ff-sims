@@ -3,9 +3,7 @@ import { useRouter } from "next/router";
 import { useSchedule } from "@/hooks/useSchedule";
 import { useStrengthOfSchedule, TeamStrength } from "@/hooks/useStrengthOfSchedule";
 import { Matchup } from "@/types/models";
-import Link from "next/link";
 import { Card, CardContent } from "@/components/ui/card";
-import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   Select,
@@ -16,19 +14,19 @@ import {
 } from "@/components/ui/select";
 import ErrorState from "@/components/design-system/ErrorState";
 import EmptyState from "@/components/design-system/EmptyState";
-import DataTable, {
-  type DataTableColumn,
-} from "@/components/design-system/DataTable";
+import ScheduleWeekBlock from "@/components/ScheduleWeekBlock";
+import {
+  computeSeasonRecords,
+  groupScheduleByWeek,
+} from "@/utils/schedule-weeks";
 
 export default function Schedule() {
   const router = useRouter();
   const leagueId = Number(router.query.leagueId);
-  const [selectedWeek, setSelectedWeek] = useState<string>("all");
-  const [selectedYear, setSelectedYear] = useState<string>("all");
-  const [selectedGameType, setSelectedGameType] = useState<string>("all");
-  const [showFutureMatchups, setShowFutureMatchups] = useState<boolean>(false);
+  const [selectedYear, setSelectedYear] = useState<string>("");
+  const [selectedTeam, setSelectedTeam] = useState<string>("all");
   const { schedule, isLoading, error } = useSchedule(leagueId, {
-    gameType: selectedGameType,
+    gameType: "all",
   });
 
   // Server-side filtering now handles playoff detection
@@ -63,51 +61,40 @@ export default function Schedule() {
         }))
       : [];
 
-  const weeks: number[] = Array.from(
-    new Set(scheduleData.map((game) => game.week))
-  ).sort((a, b) => a - b);
-
   const years: number[] = Array.from(
     new Set(scheduleData.map((game) => game.year))
   ).sort((a, b) => b - a);
 
-  // Calculate playoff start week for each year based on first WINNERS_BRACKET game
-  const playoffStartWeeks: Record<number, number> = {};
+  // Default to the latest season once data arrives, like ESPN does.
+  const activeYear =
+    selectedYear !== "" ? Number(selectedYear) : years[0] ?? undefined;
 
-  years.forEach((year) => {
-    const yearGames = scheduleData.filter((game) => game.year === year);
-    const playoffGames = yearGames.filter(
-      (game) => game.gameType === "WINNERS_BRACKET"
-    );
-    if (playoffGames.length > 0) {
-      playoffStartWeeks[year] = Math.min(
-        ...playoffGames.map((game) => game.week)
-      );
-    }
-  });
+  const seasonTeams = Array.from(
+    new Map(
+      scheduleData
+        .filter((g) => g.year === activeYear)
+        .flatMap((g) => [
+          [g.homeTeamESPNID, g.homeTeamName] as const,
+          [g.awayTeamESPNID, g.awayTeamName] as const,
+        ])
+    ).entries()
+  ).sort(([, a], [, b]) => a.localeCompare(b));
 
-  const filteredGames: Matchup[] = scheduleData.filter((game) => {
-    // Apply year filter
-    const yearMatch =
-      selectedYear === "all" || game.year.toString() === selectedYear;
+  const records =
+    activeYear !== undefined
+      ? computeSeasonRecords(scheduleData, activeYear)
+      : new Map();
+  const weekBlocks =
+    activeYear !== undefined
+      ? groupScheduleByWeek(
+          scheduleData,
+          activeYear,
+          selectedTeam === "all" ? null : Number(selectedTeam)
+        )
+      : [];
 
-    // Apply week filter
-    const weekMatch =
-      selectedWeek === "all" || game.week.toString() === selectedWeek;
+  const targetYear = activeYear;
 
-    // Apply future matchup filter
-    // If showFutureMatchups is OFF (default): only show completed games
-    // If showFutureMatchups is ON: show all games (completed and future)
-    const futureMatch = showFutureMatchups ? true : game.completed;
-
-    // Game type filtering is handled server-side via the useSchedule hook
-    return yearMatch && weekMatch && futureMatch;
-  });
-
-  // Determine the target year for calculations
-  const targetYear = selectedYear !== "all" ? parseInt(selectedYear) : undefined;
-
-  // Calculate strength of schedule using custom hook
   const { overallStrength, remainingStrength } = useStrengthOfSchedule(scheduleData, targetYear);
 
   // Helper function to get color based on difficulty
@@ -125,136 +112,6 @@ export default function Schedule() {
         return "var(--text-muted)";
     }
   };
-
-  const scheduleColumns: DataTableColumn<Matchup>[] = [
-    {
-      id: "year",
-      header: "Year",
-      cell: (game) => game.year,
-    },
-    {
-      id: "week",
-      header: "Week",
-      cell: (game) =>
-        game.playoffGameType === "CHAMPIONSHIP"
-          ? "Championship"
-          : game.playoffGameType === "THIRD_PLACE"
-          ? "Third Place Game"
-          : game.playoffGameType === "PLAYOFF"
-          ? `Playoffs (Round ${
-              game.week - (playoffStartWeeks[game.year] - 1)
-            })`
-          : `Week ${game.week}`,
-    },
-    {
-      id: "matchup",
-      header: "Matchup",
-      cell: (game) => (
-        <div className="flex flex-col md:flex-row md:items-center">
-          <Link
-            href={`/league/${leagueId}/teams/${game.homeTeamESPNID}`}
-            className="font-medium hover:underline transition-colors duration-200"
-            style={{
-              color:
-                game.completed && game.homeScore > game.awayScore
-                  ? "var(--status-success-fg)"
-                  : "var(--text-primary)",
-            }}
-          >
-            {game.homeTeamName}
-          </Link>
-          <span className="hidden md:inline mx-2">vs</span>
-          <span className="md:hidden">@</span>
-
-          <Link
-            href={`/league/${leagueId}/teams/${game.awayTeamESPNID}`}
-            className="font-medium hover:underline transition-colors duration-200"
-            style={{
-              color:
-                game.completed && game.awayScore > game.homeScore
-                  ? "var(--status-success-fg)"
-                  : "var(--text-primary)",
-            }}
-          >
-            {game.awayTeamName}
-          </Link>
-        </div>
-      ),
-    },
-    {
-      id: "score",
-      header: "Score",
-      cell: (game) =>
-        game.completed ? (
-          <span>
-            {game.homeScore.toFixed(2)} - {game.awayScore.toFixed(2)}
-          </span>
-        ) : (
-          <span style={{ color: "var(--text-muted)" }}>Upcoming</span>
-        ),
-    },
-    {
-      id: "projectedScore",
-      header: "Projected Score",
-      cell: (game) =>
-        game.completed ? (
-          <span>
-            {game.homeProjectedScore === -1
-              ? "NA"
-              : game.homeProjectedScore.toFixed(2)}{" "}
-            -{" "}
-            {game.awayProjectedScore === -1
-              ? "NA"
-              : game.awayProjectedScore.toFixed(2)}
-          </span>
-        ) : (
-          <span style={{ color: "var(--text-muted)" }}>Upcoming</span>
-        ),
-    },
-    {
-      id: "status",
-      header: "Status",
-      cell: (game) =>
-        game.completed ? (
-          <Badge
-            variant="outline"
-            className="rounded-full"
-            style={{
-              color: "var(--status-success-fg)",
-              borderColor: "var(--status-success-fg)",
-              backgroundColor: "var(--status-success-bg)",
-            }}
-          >
-            Final
-          </Badge>
-        ) : (
-          <Badge
-            variant="outline"
-            className="rounded-full"
-            style={{
-              color: "var(--status-info-fg)",
-              borderColor: "var(--status-info-fg)",
-              backgroundColor: "var(--status-info-bg)",
-            }}
-          >
-            Upcoming
-          </Badge>
-        ),
-    },
-    {
-      id: "details",
-      header: "Details",
-      cell: (game) => (
-        <Link
-          href={`/league/${leagueId}/schedule/${game.id}`}
-          className="hover:underline"
-          style={{ color: "var(--action-primary)" }}
-        >
-          View Details
-        </Link>
-      ),
-    },
-  ];
 
   return (
     <div className="space-y-8">
@@ -378,99 +235,60 @@ export default function Schedule() {
 
         <Card>
           <CardContent className="p-6">
-            <div className="flex flex-col md:flex-row justify-between items-start md:items-center mb-6">
-              <h2 className="text-xl font-semibold mb-3 md:mb-0" style={{ color: "var(--text-primary)" }}>
-                Matchups
-              </h2>
-
-              <div className="w-full md:w-auto flex flex-col md:flex-row gap-4">
-                <div className="flex items-center space-x-2">
-                  <input
-                    type="checkbox"
-                    id="showFutureMatchups"
-                    checked={showFutureMatchups}
-                    onChange={(e) => setShowFutureMatchups(e.target.checked)}
-                    className="h-4 w-4 rounded"
-                    style={{ accentColor: "var(--action-primary)" }}
-                    disabled={isLoading}
-                  />
-                  <label
-                    htmlFor="showFutureMatchups"
-                    className="text-sm font-medium"
-                    style={{ color: "var(--text-primary)" }}
-                  >
-                    Show future matchups
-                  </label>
-                </div>
-
-                <div className="flex flex-col md:flex-row gap-4">
-                  <label
-                    htmlFor="yearFilter"
-                    className="block text-sm font-medium mb-1 md:hidden"
-                  >
-                    Select Year
-                  </label>
-                  <Select
-                    value={selectedYear}
-                    onValueChange={(v) => setSelectedYear(v)}
-                    disabled={isLoading}
-                  >
-                    <SelectTrigger id="yearFilter" aria-label="Select Year" className="w-full md:w-auto">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="all">All Years</SelectItem>
-                      {years.map((year) => (
-                        <SelectItem key={year} value={String(year)}>
-                          {year}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  <label
-                    htmlFor="weekFilter"
-                    className="block text-sm font-medium mb-1 md:hidden"
-                  >
-                    Select Week
-                  </label>
-                  <Select
-                    value={selectedWeek}
-                    onValueChange={(v) => setSelectedWeek(v)}
-                    disabled={isLoading}
-                  >
-                    <SelectTrigger id="weekFilter" aria-label="Select Week" className="w-full md:w-auto">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="all">All Weeks</SelectItem>
-                      {weeks.map((week) => (
-                        <SelectItem key={week} value={String(week)}>
-                          Week {week}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  <label
-                    htmlFor="gameTypeFilter"
-                    className="block text-sm font-medium mb-1 md:hidden"
-                  >
-                    Select Game Type
-                  </label>
-                  <Select
-                    value={selectedGameType}
-                    onValueChange={(v) => setSelectedGameType(v)}
-                    disabled={isLoading}
-                  >
-                    <SelectTrigger id="gameTypeFilter" aria-label="Select Game Type" className="w-full md:w-auto">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="all">All Games</SelectItem>
-                      <SelectItem value="regular">Regular Season</SelectItem>
-                      <SelectItem value="playoffs">Playoffs</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
+            <div className="flex flex-wrap items-end gap-4 mb-6">
+              <div className="flex flex-col gap-1">
+                <label
+                  htmlFor="yearFilter"
+                  className="text-xs font-medium"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  Season
+                </label>
+                <Select
+                  value={activeYear !== undefined ? String(activeYear) : ""}
+                  onValueChange={(v) => {
+                    setSelectedYear(v);
+                    setSelectedTeam("all");
+                  }}
+                  disabled={isLoading}
+                >
+                  <SelectTrigger id="yearFilter" aria-label="Season" className="w-32">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {years.map((year) => (
+                      <SelectItem key={year} value={String(year)}>
+                        {year}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="flex flex-col gap-1">
+                <label
+                  htmlFor="teamFilter"
+                  className="text-xs font-medium"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  Team Schedule
+                </label>
+                <Select
+                  value={selectedTeam}
+                  onValueChange={(v) => setSelectedTeam(v)}
+                  disabled={isLoading}
+                >
+                  <SelectTrigger id="teamFilter" aria-label="Team Schedule" className="w-56">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All</SelectItem>
+                    {seasonTeams.map(([id, name]) => (
+                      <SelectItem key={id} value={String(id)}>
+                        {name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
               </div>
             </div>
 
@@ -484,12 +302,23 @@ export default function Schedule() {
               </div>
             ) : error ? (
               <ErrorState message={error.message} />
+            ) : weekBlocks.length === 0 ? (
+              <EmptyState title="No matchups for this season." />
             ) : (
-              <DataTable
-                columns={scheduleColumns}
-                rows={filteredGames}
-                rowKey={(game) => String(game.id)}
-              />
+              <div className="space-y-8">
+                {weekBlocks.map((block) => (
+                  <ScheduleWeekBlock
+                    key={block.week}
+                    leagueId={leagueId}
+                    label={block.label}
+                    games={block.games}
+                    records={records}
+                    highlightTeamId={
+                      selectedTeam === "all" ? null : Number(selectedTeam)
+                    }
+                  />
+                ))}
+              </div>
             )}
           </CardContent>
         </Card>
