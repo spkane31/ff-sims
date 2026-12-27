@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { useRouter } from "next/router";
-import Link from "next/link";
-import { useDraftPicks, useTransactions } from "@/hooks/useTransactions";
+import Head from "next/head";
+import { useTransactions } from "@/hooks/useTransactions";
 import { useLeagueYears } from "@/hooks/useLeagues";
-import type { DraftPick, Transaction } from "@/services/transactionsService";
+import type { Transaction } from "@/services/transactionsService";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
@@ -19,10 +19,11 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import EmptyState from "@/components/design-system/EmptyState";
 import ErrorState from "@/components/design-system/ErrorState";
 import DataTable, { type DataTableColumn } from "@/components/design-system/DataTable";
+import DraftRewindView from "@/components/draft/DraftRewindView";
 
 const LIMIT = 25;
 
-type Tab = "transactions" | "draft-picks";
+type Tab = "draft-rewind" | "transactions";
 
 function txTypeLabel(type: string): string {
   switch (type) {
@@ -44,24 +45,10 @@ function txTypeColor(type: string): string {
   }
 }
 
-// Same qualitative-palette reasoning as txTypeColor: roster position is an
-// unordered category label, not a status.
-function positionColor(position: string): string {
-  switch (position) {
-    case "QB": return "var(--chart-series-1)";
-    case "RB": return "var(--chart-series-2)";
-    case "WR": return "var(--chart-series-3)";
-    case "TE": return "var(--chart-series-4)";
-    case "K": return "var(--chart-series-5)";
-    case "DEF": return "var(--chart-series-6)";
-    default: return "var(--chart-series-6)";
-  }
-}
-
 export default function Transactions() {
   const router = useRouter();
   const leagueId = Number(router.query.leagueId);
-  const [tab, setTab] = useState<Tab>("transactions");
+  const tab: Tab = router.query.tab === "transactions" ? "transactions" : "draft-rewind";
   const [selectedYear, setSelectedYear] = useState<number>(2024);
   const [page, setPage] = useState(1);
   const [hasInitialized, setHasInitialized] = useState(false);
@@ -76,14 +63,6 @@ export default function Transactions() {
     error: txError,
   } = useTransactions(leagueId, page, LIMIT, tab === "transactions" ? selectedYear : undefined);
 
-  const {
-    draftPicks,
-    total: dpTotal,
-    totalPages: dpTotalPages,
-    isLoading: dpLoading,
-    error: dpError,
-  } = useDraftPicks(leagueId, selectedYear, page, LIMIT);
-
   useEffect(() => {
     if (!router.isReady) return;
     if (availableYears && availableYears.length > 0 && !hasInitialized) {
@@ -91,14 +70,14 @@ export default function Transactions() {
       setSelectedYear(urlYear > 0 ? urlYear : availableYears[0]);
       const urlPage = parseInt(router.query.page as string);
       if (urlPage > 0) setPage(urlPage);
-      const urlTab = router.query.tab as string;
-      if (urlTab === "draft-picks" || urlTab === "transactions") setTab(urlTab);
       setHasInitialized(true);
     }
   }, [router.isReady, router.query, availableYears, hasInitialized]);
 
   function changeTab(next: Tab) {
-    setTab(next);
+    // Draft Rewind changes the season through the URL, so pick it up here.
+    const urlYear = parseInt(router.query.year as string);
+    if (urlYear > 0) setSelectedYear(urlYear);
     setPage(1);
     router.push(
       { pathname: router.pathname, query: { ...router.query, tab: next, page: "1" } },
@@ -125,10 +104,6 @@ export default function Transactions() {
       { shallow: true }
     );
   }
-
-  const isLoading = tab === "transactions" ? txLoading : dpLoading;
-  const total = tab === "transactions" ? txTotal : dpTotal;
-  const error = tab === "transactions" ? txError : dpError;
 
   const transactionColumns: DataTableColumn<Transaction>[] = [
     {
@@ -164,59 +139,9 @@ export default function Transactions() {
     },
   ];
 
-  const draftPickColumns: DataTableColumn<DraftPick>[] = [
-    {
-      id: "round",
-      header: "Round",
-      cell: (pick) => <span style={{ color: "var(--text-primary)" }}>{pick.round}</span>,
-    },
-    {
-      id: "pickNumber",
-      header: "Pick #",
-      cell: (pick) => <span style={{ color: "var(--text-primary)" }}>{pick.pick}</span>,
-    },
-    {
-      id: "owner",
-      header: "Drafting Owner",
-      cell: (pick) => (
-        <Link
-          href={`/league/${leagueId}/teams/${pick.team_id}`}
-          className="font-medium hover:underline"
-          style={{ color: "var(--action-primary)" }}
-        >
-          {pick.owner}
-        </Link>
-      ),
-    },
-    {
-      id: "player",
-      header: "Player",
-      cell: (pick) => (
-        <Link
-          href={`/players/${pick.player_id}`}
-          className="font-medium hover:underline"
-          style={{ color: "var(--action-primary)" }}
-        >
-          {pick.player}
-        </Link>
-      ),
-    },
-    {
-      id: "position",
-      header: "Position",
-      cell: (pick) => (
-        <Badge
-          variant="outline"
-          style={{ color: positionColor(pick.position), borderColor: positionColor(pick.position) }}
-        >
-          {pick.position}
-        </Badge>
-      ),
-    },
-  ];
-
   return (
     <div className="space-y-8">
+      <Head><title>{tab === "transactions" ? "Transactions" : "Draft Rewind"} | FF Sims</title></Head>
       <section>
         <h1 className="text-3xl md:text-4xl font-bold mb-6" style={{ color: "var(--text-primary)" }}>
           Transactions
@@ -224,53 +149,58 @@ export default function Transactions() {
 
         <Tabs value={tab} onValueChange={(v) => changeTab(v as Tab)}>
           <TabsList variant="line" className="mb-6">
+            <TabsTrigger value="draft-rewind" className="px-4">
+              Draft Rewind
+            </TabsTrigger>
             <TabsTrigger value="transactions" className="px-4">
               Transactions
             </TabsTrigger>
-            <TabsTrigger value="draft-picks" className="px-4">
-              Draft Picks
-            </TabsTrigger>
           </TabsList>
 
-          {/* Year filter */}
-          <Card className="mb-6">
-            <CardContent className="p-4">
-              <div className="flex items-center gap-4">
-                <span className="text-sm font-medium" style={{ color: "var(--text-primary)" }}>
-                  Season
-                </span>
-                {yearsLoading ? (
-                  <Skeleton className="h-8 w-32" />
-                ) : (
-                  <Select
-                    value={String(selectedYear)}
-                    onValueChange={(v) => changeYear(parseInt(v))}
-                  >
-                    <SelectTrigger aria-label="Season" className="w-32">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {availableYears.map((year) => (
-                        <SelectItem key={year} value={String(year)}>
-                          {year}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                )}
-                {!isLoading && total > 0 && (
-                  <span className="text-sm" style={{ color: "var(--text-muted)" }}>
-                    {total.toLocaleString()} {tab === "transactions" ? "transactions" : "picks"}
-                  </span>
-                )}
-              </div>
-            </CardContent>
-          </Card>
-
-          {error && <ErrorState message={error.message} />}
+          {/* Draft Rewind tab */}
+          <TabsContent value="draft-rewind">
+            <DraftRewindView />
+          </TabsContent>
 
           {/* Transactions tab */}
           <TabsContent value="transactions" className="space-y-4">
+            {/* Year filter */}
+            <Card>
+              <CardContent className="p-4">
+                <div className="flex items-center gap-4">
+                  <span className="text-sm font-medium" style={{ color: "var(--text-primary)" }}>
+                    Season
+                  </span>
+                  {yearsLoading ? (
+                    <Skeleton className="h-8 w-32" />
+                  ) : (
+                    <Select
+                      value={String(selectedYear)}
+                      onValueChange={(v) => changeYear(parseInt(v))}
+                    >
+                      <SelectTrigger aria-label="Season" className="w-32">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {availableYears.map((year) => (
+                          <SelectItem key={year} value={String(year)}>
+                            {year}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  )}
+                  {!txLoading && txTotal > 0 && (
+                    <span className="text-sm" style={{ color: "var(--text-muted)" }}>
+                      {txTotal.toLocaleString()} transactions
+                    </span>
+                  )}
+                </div>
+              </CardContent>
+            </Card>
+
+            {txError && <ErrorState message={txError.message} />}
+
             <Card>
               <CardContent className="p-6">
                 {txLoading ? (
@@ -309,61 +239,6 @@ export default function Transactions() {
                   variant="outline"
                   onClick={() => goToPage(page + 1)}
                   disabled={page >= txTotalPages || txLoading}
-                >
-                  Next
-                </Button>
-              </div>
-            )}
-          </TabsContent>
-
-          {/* Draft Picks tab */}
-          <TabsContent value="draft-picks" className="space-y-4">
-            <div className="flex justify-end">
-              <Button asChild variant="outline" size="sm">
-                <Link href={`/league/${leagueId}/draft?year=${selectedYear}`}>Draft Rewind</Link>
-              </Button>
-            </div>
-            <Card>
-              <CardContent className="p-6">
-                {dpLoading ? (
-                  <div className="space-y-2">
-                    <Skeleton className="h-10 w-full" />
-                    <Skeleton className="h-10 w-full" />
-                    <Skeleton className="h-10 w-full" />
-                    <Skeleton className="h-10 w-full" />
-                    <Skeleton className="h-10 w-full" />
-                  </div>
-                ) : !draftPicks || draftPicks.length === 0 ? (
-                  <EmptyState
-                    title="No draft picks found"
-                    description="Try changing the year to see draft results"
-                  />
-                ) : (
-                  <DataTable
-                    columns={draftPickColumns}
-                    rows={draftPicks}
-                    rowKey={(pick) => `${pick.round}-${pick.pick}`}
-                  />
-                )}
-              </CardContent>
-            </Card>
-
-            {dpTotalPages > 1 && (
-              <div className="flex items-center justify-between">
-                <Button
-                  variant="outline"
-                  onClick={() => goToPage(page - 1)}
-                  disabled={page <= 1 || dpLoading}
-                >
-                  Previous
-                </Button>
-                <span className="text-sm" style={{ color: "var(--text-secondary)" }}>
-                  Page {page} of {dpTotalPages}
-                </span>
-                <Button
-                  variant="outline"
-                  onClick={() => goToPage(page + 1)}
-                  disabled={page >= dpTotalPages || dpLoading}
                 >
                   Next
                 </Button>

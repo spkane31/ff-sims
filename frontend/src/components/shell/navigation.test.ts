@@ -24,7 +24,7 @@ test("nested routes keep their parent tab active", () => {
 
 test("a shared Draft Rewind view keeps its league navigation link active", () => {
   assert.equal(
-    isActiveNavItem("/league/42/draft?year=2024&view=finish&pick=73", "/league/42/draft"),
+    isActiveNavItem("/league/42/transactions?year=2024&view=finish&pick=73", "/league/42/transactions"),
     true,
   );
 });
