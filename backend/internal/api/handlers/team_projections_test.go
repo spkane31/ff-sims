@@ -71,10 +71,10 @@ func TestTeamProjections(t *testing.T) {
 		t.Errorf("week 16 has no capture, got %v", week16)
 	}
 
-	// An explicit preset overrides the league's.
-	if _, resp := getTeamProjections(t, "/leagues/1/team-projections?scoring=ppr"); resp.Scoring != "ppr" ||
-		*projectedByESPN(t, resp, 15)[1] != 32 {
-		t.Errorf("ppr override = %+v", resp)
+	// Projections always use the league's own scoring; a scoring parameter is ignored.
+	if code, resp := getTeamProjections(t, "/leagues/1/team-projections?scoring=ppr"); code != http.StatusOK || resp.Scoring != "std" ||
+		*projectedByESPN(t, resp, 15)[1] != 28 {
+		t.Errorf("scoring=ppr: status %d, scoring %q, want 200 and the league's std", code, resp.Scoring)
 	}
 
 	// A league scoring a full point per reception (ESPN stat 53) defaults to PPR.
@@ -86,9 +86,6 @@ func TestTeamProjections(t *testing.T) {
 		t.Errorf("league 2: status %d, scoring %q, want 200 and ppr", code, resp.Scoring)
 	}
 
-	if code, _ := getTeamProjections(t, "/leagues/1/team-projections?scoring=bogus"); code != http.StatusBadRequest {
-		t.Errorf("bogus scoring: status %d, want 400", code)
-	}
 	if code, _ := getTeamProjections(t, "/leagues/3/team-projections"); code != http.StatusNotFound {
 		t.Errorf("no snapshot: status %d, want 404", code)
 	}

@@ -69,15 +69,10 @@ func leagueScoringPreset(raw json.RawMessage) tradeeval.Scoring {
 }
 
 // GetTeamProjections returns each team's projected best lineup for every
-// remaining week. The scoring query parameter overrides the league's preset.
+// remaining week, always in the preset matching the league's own scoring.
 func GetTeamProjections(c *gin.Context) {
 	leagueID, ok := parseLeagueID(c)
 	if !ok {
-		return
-	}
-	scoring := tradeeval.Scoring(c.Query("scoring"))
-	if scoring != "" && !scoring.Valid() {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "scoring must be ppr, half_ppr or std"})
 		return
 	}
 	select {
@@ -110,9 +105,7 @@ func GetTeamProjections(c *gin.Context) {
 		return
 	}
 	snap := roster.snap
-	if scoring == "" {
-		scoring = leagueScoringPreset(snap.ScoringItems)
-	}
+	scoring := leagueScoringPreset(snap.ScoringItems)
 	season := strconv.Itoa(snap.Season)
 	horizon, err := models.EvaluationHorizon(db, season, snap.FinalScoringWeek, tradeEvalNow().UTC())
 	if err != nil {
