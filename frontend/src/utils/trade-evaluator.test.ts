@@ -189,7 +189,6 @@ test("starter rows pair slots and mark who moves in and out", () => {
       { slot: "WR", playerId: 102, points: 15 },
       { slot: "FLEX", playerId: 103, points: 15 },
     ],
-    unprojected: [],
   };
   const after: LineupResult = {
     points: 32,
@@ -197,7 +196,6 @@ test("starter rows pair slots and mark who moves in and out", () => {
       { slot: "WR", playerId: null, points: null },
       { slot: "FLEX", playerId: 201, points: 32 },
     ],
-    unprojected: [],
   };
   const names = new Map([[102, "Alpha WR"], [103, "Alpha RB"], [201, "Beta RB"]]);
 

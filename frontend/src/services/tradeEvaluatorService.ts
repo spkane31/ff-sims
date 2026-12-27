@@ -72,7 +72,6 @@ export interface Starter {
 export interface LineupResult {
   points: number;
   starters: Starter[];
-  unprojected: number[];
 }
 
 export interface TeamWeek {
